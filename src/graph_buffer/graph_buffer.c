@@ -27,6 +27,7 @@ enum {
  * blob that states one outranks a blob that does not. */
 #define CBM_EDGE_CONF_ABSENT (-1.0)
 #include "graph_buffer/graph_buffer.h"
+#include "pipeline/model_cache.h"
 #include "cbm.h"           /* CBM_PROP_TYPED_ONLY */
 #include <yyjson/yyjson.h> // url_path extraction must match json_extract semantics
 #include "store/store.h"
@@ -89,6 +90,9 @@ typedef struct {
 } gb_handler_t;
 
 struct cbm_gbuf {
+    struct cbm_model_cache *model;
+    void (*destroy_model)(struct cbm_model_cache *);
+    bool model_projection;
     char *project;
     char *root_path;
     int64_t next_id;
@@ -792,7 +796,7 @@ static void cascade_delete_edges(cbm_gbuf_t *gb, const id_set_t *deleted_ids) {
 
 /* Register a node in primary (QN, ID) and secondary (label, name) indexes. */
 static void register_node_in_indexes(cbm_gbuf_t *gb, cbm_gbuf_node_t *node) {
-    cbm_ht_set(gb->node_by_qn, node->qualified_name, node);
+    if (!gb->model_projection) cbm_ht_set(gb->node_by_qn, node->qualified_name, node);
 
     if (!gb->by_id_off) {
         if (node->id >= gb->by_id_cap) {
@@ -818,11 +822,18 @@ static void register_node_in_indexes(cbm_gbuf_t *gb, cbm_gbuf_node_t *node) {
     node_array_push(by_label, node);
 
     /* A worker buffer has no name index; the flag was set with the text. */
-    if (gb->nodes_by_name && gb_name_indexed(node)) {
+    if (!gb->model_projection && gb->nodes_by_name && gb_name_indexed(node)) {
         node_ptr_array_t *by_name =
             get_or_create_node_array(gb->nodes_by_name, node->name ? node->name : "");
         node_array_push(by_name, node);
     }
+}
+
+/* Borrowed projection nodes outlive the worker and must never be added
+ * to the buffer's owning node list. Only rebuild its lookup indexes. */
+void cbm_gbuf_borrow_model_node(cbm_gbuf_t *gb, cbm_gbuf_node_t *node) {
+    node->typed_only = gb_props_typed_only(node->properties_json);
+    register_node_in_indexes(gb, node);
 }
 
 /* Per-key index arrays start at two slots: on the kernel the secondary
@@ -981,10 +992,23 @@ cbm_gbuf_t *cbm_gbuf_new_worker(const char *project, const char *root_path,
 
 static void gb_free_span_vec(const char *qn, void *value, void *ud);
 
+struct cbm_model_cache *cbm_gbuf_model(const cbm_gbuf_t *gb) {
+    return gb->model;
+}
+
+void cbm_gbuf_attach_model(cbm_gbuf_t *gb, struct cbm_model_cache *cache,
+                           void (*destroy)(struct cbm_model_cache *), bool projection) {
+    if (gb->model) gb->destroy_model(gb->model);
+    gb->model = cache;
+    gb->destroy_model = destroy;
+    gb->model_projection = projection;
+}
+
 void cbm_gbuf_free(cbm_gbuf_t *gb) {
     if (!gb) {
         return;
     }
+    if (gb->model) gb->destroy_model(gb->model);
     if (gb->variant_spans) {
         cbm_ht_foreach(gb->variant_spans, gb_free_span_vec, NULL);
         cbm_ht_free(gb->variant_spans);
@@ -1063,8 +1087,160 @@ void cbm_gbuf_free(cbm_gbuf_t *gb) {
 
 /* ── Vector storage ──────────────────────────────────────────────── */
 
-int cbm_gbuf_store_vector(cbm_gbuf_t *gb, int64_t node_id, const uint8_t *vector, int vector_len) {
-    if (!gb || !vector || vector_len <= 0) {
+
+/* The incremental writer already uses database node ids. Keep vector
+ * ownership in the buffer just as in the initial page writer. */
+static int cmp_dump_vectors_by_id(const void *a, const void *b);
+
+static int token_order(const void *lhs, const void *rhs) {
+    return strcmp(((const CBMDumpTokenVec *)lhs)->token, ((const CBMDumpTokenVec *)rhs)->token);
+}
+
+/* Merge the two sorted live sets with the published rows. Read to completion
+ * before mutating either cursor's table. This avoids per-row temporary tables
+ * and never submits a retained or byte-identical vector to SQLite for writing. */
+static bool repair_vectors(const cbm_gbuf_t *gb, sqlite3 *db, const char *project, bool tokens) {
+    const char *scan = tokens ?
+        "SELECT id,vector,token,idf FROM token_vectors WHERE project=?1 ORDER BY token" :
+        "SELECT node_id,vector FROM node_vectors WHERE project=?1 ORDER BY node_id";
+    const char *put = tokens ?
+        "INSERT INTO token_vectors(project,token,vector,idf) VALUES(?1,?2,?3,?4)"
+        " ON CONFLICT(project,token) DO UPDATE SET vector=excluded.vector,idf=excluded.idf" :
+        "INSERT INTO node_vectors(project,node_id,vector) VALUES(?1,?2,?3)"
+        " ON CONFLICT(node_id) DO UPDATE SET vector=excluded.vector WHERE project=excluded.project";
+    const char *del = tokens ? "DELETE FROM token_vectors WHERE id=?1" :
+                               "DELETE FROM node_vectors WHERE node_id=?1";
+    int n = tokens ? gb->dump_token_vec_count : gb->dump_vector_count;
+    bool *keep = calloc((size_t)n + 1, sizeof(bool));
+    int64_t *removed = NULL;
+    size_t count = 0, cap = 0;
+    sqlite3_stmt *st = NULL;
+    bool ok = keep && sqlite3_prepare_v2(db, scan, -1, &st, NULL) == SQLITE_OK &&
+              sqlite3_bind_text(st, 1, project, -1, SQLITE_STATIC) == SQLITE_OK;
+    int rc = SQLITE_ERROR, i = 0;
+    while (ok && (rc = sqlite3_step(st)) == SQLITE_ROW) {
+        int64_t id = sqlite3_column_int64(st, 0);
+        const char *word = tokens ? (const char *)sqlite3_column_text(st, 2) : NULL;
+        if (tokens && !word) break;
+        while (i < n && (tokens ? strcmp(gb->dump_token_vecs[i].token, word) < 0 :
+                                  gb->dump_vectors[i].node_id < id)) i++;
+        if (i == n || (tokens ? strcmp(gb->dump_token_vecs[i].token, word) != 0 :
+                               gb->dump_vectors[i].node_id != id)) {
+            if (count == cap) {
+                cap = cap ? cap * 2 : 64;
+                int64_t *grown = realloc(removed, cap * sizeof(*removed));
+                if (!grown) break;
+                removed = grown;
+            }
+            removed[count++] = id;
+            continue;
+        }
+        const void *data = tokens ? gb->dump_token_vecs[i].vector : gb->dump_vectors[i].vector;
+        int len = tokens ? gb->dump_token_vecs[i].vector_len : gb->dump_vectors[i].vector_len;
+        const void *old = sqlite3_column_blob(st, 1);
+        keep[i] = !data || (old && sqlite3_column_bytes(st, 1) == len &&
+                  !memcmp(old, data, (size_t)len) && (!tokens ||
+                  sqlite3_column_int64(st, 3) == (int64_t)(gb->dump_token_vecs[i].idf * 1000)));
+        i++;
+    }
+    sqlite3_finalize(st);
+    st = NULL;
+    ok = ok && rc == SQLITE_DONE && sqlite3_prepare_v2(db, del, -1, &st, NULL) == SQLITE_OK;
+    for (size_t j = 0; ok && j < count; j++)
+        ok = sqlite3_bind_int64(st, 1, removed[j]) == SQLITE_OK &&
+             sqlite3_step(st) == SQLITE_DONE && sqlite3_reset(st) == SQLITE_OK;
+    sqlite3_finalize(st);
+    free(removed);
+    st = NULL;
+    ok = ok && sqlite3_prepare_v2(db, put, -1, &st, NULL) == SQLITE_OK &&
+         sqlite3_bind_text(st, 1, project, -1, SQLITE_STATIC) == SQLITE_OK;
+    for (i = 0; ok && i < n; i++) {
+        if (keep[i]) continue;
+        if (tokens) {
+            const CBMDumpTokenVec *v = &gb->dump_token_vecs[i];
+            ok = sqlite3_bind_text(st, 2, v->token, -1, SQLITE_STATIC) == SQLITE_OK &&
+                 sqlite3_bind_blob(st, 3, v->vector, v->vector_len, SQLITE_STATIC) == SQLITE_OK &&
+                 sqlite3_bind_int64(st, 4, (int64_t)(v->idf * 1000)) == SQLITE_OK;
+        } else {
+            const CBMDumpVector *v = &gb->dump_vectors[i];
+            ok = v->vector && sqlite3_bind_int64(st, 2, v->node_id) == SQLITE_OK &&
+                 sqlite3_bind_blob(st, 3, v->vector, v->vector_len, SQLITE_STATIC) == SQLITE_OK;
+        }
+        ok = ok && sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(db) == 1 &&
+             sqlite3_reset(st) == SQLITE_OK;
+    }
+    free(keep);
+    sqlite3_finalize(st);
+    return ok;
+}
+
+/* The purge snapshot identifies every old node ID losing ownership.
+ * The active term inventory carries the previous and current export gate.
+ * All other rows are untouched, including on generation-local ID remaps. */
+static bool publish_vector_changes(const cbm_gbuf_t *gb, sqlite3 *db, const char *project) {
+    if (gb->model->write_failed || sqlite3_exec(db,
+            "DELETE FROM node_vectors WHERE node_id IN (SELECT id FROM old_vectors)",NULL,NULL,NULL)
+            != SQLITE_OK) return false;
+    sqlite3_stmt *st = NULL;
+    bool ok = sqlite3_prepare_v2(db,"DELETE FROM token_vectors WHERE project=?1 AND token=?2",
+                                  -1,&st,NULL) == SQLITE_OK &&
+              sqlite3_bind_text(st,1,project,-1,SQLITE_STATIC) == SQLITE_OK;
+    for (cbm_model_term_t *t = gb->model->vocabulary; ok && t; t = t->next) {
+        if (!t->was_exported || t->exported) continue;
+        ok = sqlite3_bind_text(st,2,t->name,-1,SQLITE_STATIC)==SQLITE_OK &&
+             sqlite3_step(st)==SQLITE_DONE && sqlite3_reset(st)==SQLITE_OK;
+    }
+    sqlite3_finalize(st);
+    st = NULL;
+    ok = ok && sqlite3_prepare_v2(db,
+        "INSERT INTO node_vectors(project,node_id,vector) VALUES(?1,?2,?3)"
+        " ON CONFLICT(node_id) DO UPDATE SET vector=excluded.vector"
+        " WHERE project=excluded.project AND vector IS NOT excluded.vector",-1,&st,NULL)==SQLITE_OK &&
+        sqlite3_bind_text(st,1,project,-1,SQLITE_STATIC)==SQLITE_OK;
+    for (int i=0; ok && i<gb->dump_vector_count; i++) {
+        const CBMDumpVector *v=&gb->dump_vectors[i];
+        ok = v->vector && sqlite3_bind_int64(st,2,v->node_id)==SQLITE_OK &&
+             sqlite3_bind_blob(st,3,v->vector,v->vector_len,SQLITE_STATIC)==SQLITE_OK &&
+             sqlite3_step(st)==SQLITE_DONE && sqlite3_reset(st)==SQLITE_OK;
+    }
+    sqlite3_finalize(st);
+    st = NULL;
+    ok = ok && sqlite3_prepare_v2(db,
+        "INSERT INTO token_vectors(project,token,vector,idf) VALUES(?1,?2,?3,?4)"
+        " ON CONFLICT(project,token) DO UPDATE SET vector=excluded.vector,idf=excluded.idf"
+        " WHERE vector IS NOT excluded.vector OR idf IS NOT excluded.idf",-1,&st,NULL)==SQLITE_OK &&
+        sqlite3_bind_text(st,1,project,-1,SQLITE_STATIC)==SQLITE_OK;
+    for (int i=0; ok && i<gb->dump_token_vec_count; i++) {
+        const CBMDumpTokenVec *v=&gb->dump_token_vecs[i];
+        ok = sqlite3_bind_text(st,2,v->token,-1,SQLITE_STATIC)==SQLITE_OK &&
+             sqlite3_bind_blob(st,3,v->vector,v->vector_len,SQLITE_STATIC)==SQLITE_OK &&
+             sqlite3_bind_int64(st,4,(int64_t)(v->idf*1000))==SQLITE_OK &&
+             sqlite3_step(st)==SQLITE_DONE && sqlite3_reset(st)==SQLITE_OK;
+    }
+    sqlite3_finalize(st);
+    return ok;
+}
+
+int cbm_gbuf_replace_vectors(const cbm_gbuf_t *gb, cbm_store_t *store, const char *project) {
+    sqlite3 *db = cbm_store_get_db(store);
+    if (gb->dump_vector_count > 1)
+        qsort(gb->dump_vectors, (size_t)gb->dump_vector_count, sizeof(*gb->dump_vectors),
+              cmp_dump_vectors_by_id);
+    if (gb->dump_token_vec_count > 1)
+        qsort(gb->dump_token_vecs, (size_t)gb->dump_token_vec_count, sizeof(*gb->dump_token_vecs),
+              token_order);
+    if (gb->model && gb->model->loaded && gb->model->ordered) {
+        /* A sparse change set must never be mistaken for a complete image
+         * after an allocation or validation failure. Roll back instead. */
+        return gb->model->complete && publish_vector_changes(gb, db, project) ? 0 : GB_ERR;
+    }
+    return sqlite3_exec(db, "CREATE UNIQUE INDEX IF NOT EXISTS idx_model_token"
+                            " ON token_vectors(project,token)", NULL, NULL, NULL) == SQLITE_OK &&
+           repair_vectors(gb, db, project, false) && repair_vectors(gb, db, project, true) ? 0 : GB_ERR;
+}
+
+static int buffer_vector(cbm_gbuf_t *gb, int64_t node_id, const uint8_t *vector, int vector_len) {
+    if (!gb || (!vector && !gb->model_projection)) {
         return GB_ERR;
     }
     enum { VEC_INIT_CAP = 1024, VEC_GROW = 2 };
@@ -1080,6 +1256,10 @@ int cbm_gbuf_store_vector(cbm_gbuf_t *gb, int64_t node_id, const uint8_t *vector
         gb->dump_vector_cap = new_cap;
     }
     /* Copy vector data */
+    if (!vector) {
+        gb->dump_vectors[gb->dump_vector_count++] = (CBMDumpVector){.node_id=node_id};
+        return 0;
+    }
     uint8_t *vec_copy = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)vector_len);
     if (!vec_copy) {
         return GB_ERR;
@@ -1093,6 +1273,14 @@ int cbm_gbuf_store_vector(cbm_gbuf_t *gb, int64_t node_id, const uint8_t *vector
         .vector_len = vector_len,
     };
     return 0;
+}
+
+int cbm_gbuf_store_vector(cbm_gbuf_t *gb, int64_t id, const uint8_t *v, int len) {
+    return v && len > 0 ? buffer_vector(gb, id, v, len) : GB_ERR;
+}
+
+int cbm_gbuf_retain_vector(cbm_gbuf_t *gb, int64_t id) {
+    return buffer_vector(gb, id, NULL, 0);
 }
 
 int cbm_gbuf_store_token_vector(cbm_gbuf_t *gb, const char *token, const uint8_t *vector,
@@ -1915,7 +2103,7 @@ int64_t cbm_gbuf_upsert_node(cbm_gbuf_t *gb, const char *label, const char *name
     }
 
     /* Check if node already exists */
-    cbm_gbuf_node_t *existing = cbm_ht_get(gb->node_by_qn, qualified_name);
+    cbm_gbuf_node_t *existing = gb->model_projection ? NULL : cbm_ht_get(gb->node_by_qn, qualified_name);
     if (existing) {
         /* Don't let a per-file "Module" def touch a structural directory node
          * ("Project" root or "Folder"). In a directory-based-module language

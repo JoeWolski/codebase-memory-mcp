@@ -101,6 +101,11 @@ typedef struct {
                                        * the file until the child tree is quiescent.
                                        * The child chooses its CRT binary mode on Windows.
                                        * Never modified or deleted by this API. */
+#ifdef __linux__
+    /* Optional persistent worker launcher. A negative result declines
+     * before spawning, zero reports a transport failure. */
+    int (*launch_worker)(char **argv, int log_fd);
+#endif
 } cbm_proc_opts_t;
 
 #define CBM_SUBPROCESS_DEFAULT_CANCEL_GRACE_MS 1000

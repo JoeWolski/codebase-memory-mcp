@@ -413,6 +413,9 @@ typedef enum {
 } cbm_subprocess_lifecycle_t;
 
 struct cbm_subprocess {
+#ifdef __linux__
+    int (*launch_worker)(char **argv, int log_fd);
+#endif
     char *bin;
     char **argv;
     size_t argc;
@@ -1100,6 +1103,9 @@ static cbm_subprocess_t *cbm_subprocess_copy_opts(const cbm_proc_opts_t *opts) {
         return NULL;
     }
     cbm_arena_init_lazy(&process->stdout_arena, 256);
+#ifdef __linux__
+    process->launch_worker = opts->launch_worker;
+#endif
     process->bin = cbm_strdup(opts->bin);
     process->windows_cmd_payload =
         opts->windows_cmd_payload ? cbm_strdup(opts->windows_cmd_payload) : NULL;
@@ -2165,7 +2171,17 @@ static int cbm_subprocess_spawn_posix(cbm_subprocess_t *process) {
         }
     }
 #else
-    pid = cbm_fork_with_retry();
+#ifdef __linux__
+    if (process->launch_worker) {
+        pid = process->launch_worker(process->argv, output);
+        if (pid == 0) {
+            close(input);
+            close(output);
+            return -1;
+        }
+    }
+#endif
+    if (pid < 0) pid = cbm_fork_with_retry();
     if (pid < 0) {
         (void)close(input);
         (void)close(output);

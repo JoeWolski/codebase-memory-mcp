@@ -263,6 +263,7 @@ static const ext_entry_t EXT_TABLE[] = {
     /* Ruby */
     {".gemspec", CBM_LANG_RUBY},
     {".rake", CBM_LANG_RUBY},
+    {".rbuf", CBM_LANG_RBUF},
     {".rb", CBM_LANG_RUBY},
 
     /* Rust */
@@ -310,6 +311,7 @@ static const ext_entry_t EXT_TABLE[] = {
     {"ssh_config", CBM_LANG_SSHCONFIG},
     {"sshd_config", CBM_LANG_SSHCONFIG},
     {"BUILD", CBM_LANG_STARLARK},
+    {"MODULE.bazel", CBM_LANG_STARLARK},
     {"BUILD.bazel", CBM_LANG_STARLARK},
     {"WORKSPACE", CBM_LANG_STARLARK},
     {"WORKSPACE.bazel", CBM_LANG_STARLARK},
@@ -771,6 +773,7 @@ static const filename_entry_t FILENAME_TABLE[] = {
     {"sshd_config", CBM_LANG_SSHCONFIG},
     {".ssh/config", CBM_LANG_SSHCONFIG},
     {"BUILD", CBM_LANG_STARLARK},
+    {"MODULE.bazel", CBM_LANG_STARLARK},
     {"BUILD.bazel", CBM_LANG_STARLARK},
     {"WORKSPACE", CBM_LANG_STARLARK},
     {"WORKSPACE.bazel", CBM_LANG_STARLARK},
@@ -869,6 +872,7 @@ static const char *LANG_NAMES[CBM_LANG_COUNT] = {
     [CBM_LANG_CHIALISP] = "Chialisp",
     [CBM_LANG_PDF] = "PDF",
     [CBM_LANG_ASCIIDOC] = "AsciiDoc",
+    [CBM_LANG_RBUF] = "RBUF",
     [CBM_LANG_DIAGRAM] = "Diagram",
     [CBM_LANG_OPENAPI] = "OpenAPI",
     [CBM_LANG_FENNEL] = "Fennel",
@@ -1063,6 +1067,7 @@ static CBMLanguage lang_for_filename(const cbm_userconfig_t *ucfg, const char *f
         const char *ext;
         CBMLanguage lang;
     } COMPOUND_EXT_TABLE[] = {
+        {".MODULE.bazel", CBM_LANG_STARLARK},
         {".blade.php", CBM_LANG_BLADE},
         {".drawio.svg", CBM_LANG_DIAGRAM},     /* draw.io's editable SVG: its diagram, not XML */
         {".excalidraw.svg", CBM_LANG_DIAGRAM}, /* an Excalidraw export with its scene */

@@ -1815,6 +1815,77 @@ static int exporting_index_callback(const char *name, const char *path, void *ud
     return 0;
 }
 
+TEST(watcher_ignored_output_does_not_schedule_index) {
+    char *root = th_mktempdir("cbm_watcher_ignored");
+    ASSERT(root != NULL);
+    ASSERT_EQ(wt_git(root, "init -q"), 0);
+    char path[512];
+    th_write_file(wt_path(path, sizeof(path), root, ".gitignore"), "generated/\n");
+    th_write_file(wt_path(path, sizeof(path), root, ".cbmignore"), "/vendor-src/\n");
+    th_write_file(wt_path(path, sizeof(path), root, "generated/file.cc"), "int x;");
+    th_write_file(wt_path(path, sizeof(path), root, "vendor-src/file.cc"), "int y;");
+    ASSERT_EQ(wt_git(root, "add -f ."), 0);
+    ASSERT_EQ(wt_git(root, "commit -q -m baseline"), 0);
+    cbm_store_t *store = cbm_store_open_memory();
+    cbm_watcher_t *w = cbm_watcher_new(store, index_callback, NULL);
+    cbm_watcher_watch(w, "ignored", root);
+    index_call_count = 0;
+    cbm_watcher_poll_once(w);
+    th_write_file(wt_path(path, sizeof(path), root, "generated/file.cc"), "int generated;");
+    th_write_file(wt_path(path, sizeof(path), root, "vendor-src/file.cc"), "int ignored;");
+    cbm_watcher_touch(w, "ignored");
+    cbm_watcher_poll_once(w);
+    ASSERT_EQ(wt_git(root, "mv vendor-src/file.cc generated/renamed.cc"), 0);
+    cbm_watcher_touch(w, "ignored");
+    cbm_watcher_poll_once(w);
+    int ignored_calls = index_call_count;
+    th_write_file(wt_path(path, sizeof(path), root, ".git/info/exclude"), "another-output/\n");
+    for (int i = 0; i < 2; i++) {
+        cbm_watcher_touch(w, "ignored");
+        cbm_watcher_poll_once(w);
+        ASSERT_EQ(index_call_count, 1);
+    }
+    th_write_file(wt_path(path, sizeof(path), root, "main.cc"), "int source;");
+    cbm_watcher_touch(w, "ignored");
+    cbm_watcher_poll_once(w);
+    cbm_watcher_free(w);
+    cbm_store_close(store);
+    th_cleanup(root);
+    ASSERT_EQ(ignored_calls, 0);
+    ASSERT_EQ(index_call_count, 2);
+    PASS();
+}
+
+TEST(watcher_rename_across_ignore_boundary_once_per_move) {
+    char *root = th_mktempdir("cbm_watcher_boundary");
+    ASSERT(root != NULL);
+    ASSERT_EQ(wt_git(root, "init -q"), 0);
+    char path[512];
+    th_write_file(wt_path(path, sizeof(path), root, ".gitignore"), "*.gen.cc\n");
+    th_write_file(wt_path(path, sizeof(path), root, "main.cc"), "int source;");
+    ASSERT_EQ(wt_git(root, "add ."), 0);
+    ASSERT_EQ(wt_git(root, "commit -q -m baseline"), 0);
+    cbm_store_t *store = cbm_store_open_memory();
+    cbm_watcher_t *w = cbm_watcher_new(store, index_callback, NULL);
+    cbm_watcher_watch(w, "moves", root);
+    index_call_count = 0;
+    cbm_watcher_poll_once(w);
+    ASSERT_EQ(index_call_count, 0);
+    const char *moves[] = {"mv main.cc main.gen.cc", "mv main.gen.cc main.cc"};
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ(wt_git(root, moves[i]), 0);
+        for (int poll = 0; poll < 2; ++poll) {
+            cbm_watcher_touch(w, "moves");
+            cbm_watcher_poll_once(w);
+            ASSERT_EQ(index_call_count, i + 1);
+        }
+    }
+    cbm_watcher_free(w);
+    cbm_store_close(store);
+    th_cleanup(root);
+    PASS();
+}
+
 TEST(watcher_own_artifact_export_does_not_retrigger_issue1953) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_watcher_1953_XXXXXX");
@@ -4885,6 +4956,8 @@ SUITE(watcher) {
     RUN_TEST(watcher_identical_watch_preserves_dirty_baseline);
     RUN_TEST(watcher_detects_new_file);
     RUN_TEST(watcher_no_change_no_reindex);
+    RUN_TEST(watcher_ignored_output_does_not_schedule_index);
+    RUN_TEST(watcher_rename_across_ignore_boundary_once_per_move);
     RUN_TEST(watcher_own_artifact_export_does_not_retrigger_issue1953);
     RUN_TEST(watcher_dirty_state_reindexes_once_issue937);
     RUN_TEST(watcher_failed_reindex_retries_issue937);

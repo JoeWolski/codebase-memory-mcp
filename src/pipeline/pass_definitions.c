@@ -10,6 +10,8 @@
  *
  * Depends on: extraction layer (cbm.h), graph_buffer, pipeline internals
  */
+#include "discover/release_headers.h"
+#include "header_cache.h"
 #include "foundation/constants.h"
 
 enum { PD_RING = 4, PD_RING_MASK = 3, PD_JSON_MARGIN = 10, PD_ESC_MARGIN = 3, PD_ESC_SPACE = 2 };
@@ -58,7 +60,7 @@ static char *read_file(const char *path, int *out_len, long *out_size,
     if (out_status) {
         *out_status = CBM_READ_OK;
     }
-    FILE *f = cbm_fopen(path, "rb");
+    FILE *f = cbm_discovered_open(path);
     if (!f) {
         if (out_status) {
             *out_status = CBM_READ_OPEN_FAIL;
@@ -1298,6 +1300,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
      * target file's defs haven't been extracted yet. Result cache is
      * required for this two-phase ordering. */
     CBMFileResult **local_cache = ctx->result_cache;
+    CBMHeaderCache *syntax = NULL;
     bool owns_local_cache = false;
     if (!local_cache) {
         local_cache = (CBMFileResult **)cbm_calloc(CBM_MEM_CLASS_EXTRACT,
@@ -1323,6 +1326,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
                 cbm_free(CBM_MEM_CLASS_EXTRACT, local_cache);
             }
             cbm_work_arena_release();
+            cbm_header_cache_close(syntax);
             return CBM_NOT_FOUND;
         }
 
@@ -1387,6 +1391,10 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         /* Studio Export XML is transformed to one cacheable aggregate so later
          * passes see the same calls/usages/semantic carriers as native UDL. */
         CBMIncludeScope include_scope = cbm_pipeline_include_scope(ctx);
+        if (lang == CBM_LANG_CPP && !strncmp(rel, CBM_RELEASE_PREFIX, sizeof(CBM_RELEASE_PREFIX)-1)) {
+            if (!syntax) syntax = cbm_header_cache_open(ctx->repo_path);
+            cbm_header_cache_bind(syntax);
+        }
         CBMFileResult *result =
             cbm_pipeline_test_force_extract_null(ctx, lang) ? NULL
             : lang == CBM_LANG_OBJECTSCRIPT_EXPORT
@@ -1396,6 +1404,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
                       source, source_len, lang, ctx->project_name, rel, CBM_EXTRACT_BUDGET, NULL,
                       NULL /* no extra defines or include paths */, ctx->macro_table, NULL,
                       ctx->test_declarations, &include_scope);
+        cbm_header_cache_bind(NULL);
         free(source);
 
         if (!cbm_pipeline_test_extraction_ok(ctx, lang, result)) {
@@ -1579,9 +1588,11 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
     cbm_log_info("pass.done", "pass", "definitions", "defs", itoa_log(total_defs), "calls",
                  itoa_log(total_calls), "imports", itoa_log(total_imports), "errors",
                  itoa_log(errors));
+    cbm_header_cache_close(syntax);
     return 0;
 
 configured_failure:
+    cbm_header_cache_close(syntax);
     if (owns_local_cache) {
         for (int j = 0; j < file_count; j++) {
             cbm_free_result(local_cache[j]);

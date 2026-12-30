@@ -2853,6 +2853,9 @@ static const CBMLangSpec lang_specs[CBM_LANG_COUNT] = {
     // CBM_LANG_ASCIIDOC — AsciiDoc documents. No grammar row, as PDF: extraction
     // reads the file itself (cbm_adoc_extract_document, doc_adoc.c). Zero spec.
 
+    // CBM_LANG_RBUF uses the bounded schema parser in rbuf.c. No tree-sitter
+    // grammar or runtime call vocabulary.
+
     // CBM_LANG_DIAGRAM — diagram files. No grammar row, as PDF: extraction reads
     // the file itself (cbm_extract_diagram_file, diagram.c). Zero spec.
 

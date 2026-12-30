@@ -16,6 +16,10 @@
 /* ── Opaque handle ──────────────────────────────────────────────── */
 
 typedef struct cbm_gbuf cbm_gbuf_t;
+struct cbm_model_cache;
+struct cbm_model_cache *cbm_gbuf_model(const cbm_gbuf_t *gb);
+void cbm_gbuf_attach_model(cbm_gbuf_t *gb, struct cbm_model_cache *cache,
+                           void (*destroy)(struct cbm_model_cache *), bool projection);
 
 /* Forward declare store for dump path */
 typedef struct cbm_store cbm_store_t;
@@ -239,6 +243,10 @@ int cbm_gbuf_delete_edges_from_label(cbm_gbuf_t *gb, const char *type, const cha
 int cbm_gbuf_delete_edges(cbm_gbuf_t *gb, const cbm_gbuf_edge_t **edges, int n);
 
 /* ── Vector storage (for semantic embeddings) ───────────────────── */
+
+/* Replace the project vector model inside an existing write transaction. */
+int cbm_gbuf_retain_vector(cbm_gbuf_t *gb, int64_t id);
+int cbm_gbuf_replace_vectors(const cbm_gbuf_t *gb, cbm_store_t *store, const char *project);
 
 /* Store an int8-quantized vector for a node. The vector data is copied.
  * Called by pass_semantic_edges after computing RI vectors.

@@ -148,9 +148,18 @@ cbm_gitignore_t *cbm_gitignore_parse(const char *content);
 
 /* Check if a relative path matches any gitignore pattern.
  * rel_path should use '/' separators. is_dir indicates if path is a directory. */
+int cbm_gitignore_match_result(const cbm_gitignore_t *gi, const char *rel_path, bool is_dir);
 bool cbm_gitignore_matches(const cbm_gitignore_t *gi, const char *rel_path, bool is_dir);
 
 /* Free a gitignore matcher. NULL-safe. */
+/* One porcelain poll, with paths relative to the enclosing repository. */
+typedef struct cbm_poll_rules cbm_poll_rules_t;
+cbm_poll_rules_t *cbm_poll_rules_new(const char *root);
+uint64_t cbm_gitignore_signature(const cbm_gitignore_t *gi, uint64_t seed);
+uint64_t cbm_poll_external_signature(const cbm_poll_rules_t *rules);
+bool cbm_poll_ignored(cbm_poll_rules_t *rules, const char *path);
+void cbm_poll_rules_free(cbm_poll_rules_t *rules);
+
 void cbm_gitignore_free(cbm_gitignore_t *gi);
 
 /* Append all patterns from src into dst. dst takes ownership of deep copies
@@ -181,11 +190,11 @@ typedef enum {
 /* Check if a directory name should always be skipped (e.g. .git, node_modules).
  * Only checks the basename, not the full path. Two built-in rules need more
  * than the name and are not in this list: a directory named env is skipped only
- * when it is a Python virtual environment, and deploy/ and deployed/ are walked
- * for their configuration files only (cbm_discover_config_only_dir). */
+ * when it is a Python virtual environment, and deployed/ is walked
+ * for its configuration files only (cbm_discover_config_only_dir). */
 bool cbm_should_skip_dir(const char *dirname, cbm_index_mode_t mode);
 
-/* True for deploy and deployed: walked, but only files whose language passes
+/* True for deployed/. Only files whose language passes
  * cbm_language_is_deployment_config are indexed in them, at any depth; their
  * program source is not. Not applied below a JVM source root, and lifted by a
  * .cbmignore negation of the directory, as for the skip list. */
@@ -233,7 +242,28 @@ typedef struct {
     int64_t max_file_size;                              /* 0 = no per-file limit */
     const cbm_index_resource_policy_t *resource_policy; /* NULL = no resource limits */
     cbm_index_resource_violation_t *resource_violation; /* optional exact diagnostic */
+    const cbm_file_info_t *prior_headers;
+    int prior_header_count;
+    bool workspace_only;
+    bool watcher;
+    bool release_headers; /* Only index passes, never watcher polls. */
 } cbm_discover_opts_t;
+#ifdef __linux__
+typedef struct {
+    char generation[64];
+    char controls[65], pending_controls[65], workspace_generation[64];
+    int nodes, edges;
+} cbm_worker_counts_t;
+cbm_worker_counts_t *cbm_discover_worker_counts(const char *root);
+int cbm_discover_notification_fd(void);
+void cbm_discover_arm_notification(int fd, const char *root);
+bool cbm_discover_wait_notification(char root[4096], int timeout);
+const char *cbm_discover_delta_path(void);
+const char *cbm_discover_delta_generation(void);
+bool cbm_discover_worker_pending(const char *root);
+void cbm_discover_worker_prepare(bool busy);
+char *cbm_discover_digest_slot(const cbm_file_info_t *file, int i);
+#endif
 
 typedef enum {
     CBM_DISCOVER_ERROR = -1,

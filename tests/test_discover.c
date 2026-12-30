@@ -102,8 +102,8 @@ TEST(skip_terraform) {
     ASSERT_TRUE(cbm_should_skip_dir(".terraform", CBM_MODE_FULL));
     PASS();
 }
-TEST(skip_coverage) {
-    ASSERT_TRUE(cbm_should_skip_dir("coverage", CBM_MODE_FULL));
+TEST(include_coverage) {
+    ASSERT_FALSE(cbm_should_skip_dir("coverage", CBM_MODE_FULL));
     PASS();
 }
 TEST(skip_idea) {
@@ -1132,12 +1132,7 @@ static bool disc_has(const cbm_file_info_t *files, int count, const char *rel_pa
     return false;
 }
 
-/* A .gitignore never hides a file git tracks: git applies ignore rules to
- * untracked paths only. cluster-api's nested `.gitignore` line `manager`,
- * meant for a built binary, hid its tracked config/manager/ kustomization.
- * Untracked ignored files stay out, also inside a directory that is entered
- * only for its tracked content. */
-TEST(discover_gitignore_never_hides_tracked_files) {
+TEST(discover_gitignore_matches_git_no_index) {
     char *base = th_mktempdir("cbm_disc_tracked");
     ASSERT(base != NULL);
     if (disc_git(base, "init -q") != 0) {
@@ -1174,10 +1169,10 @@ TEST(discover_gitignore_never_hides_tracked_files) {
     ASSERT_EQ(force_rc, 0);
     ASSERT_EQ(rc, 0);
     ASSERT_TRUE(main_found);
-    /* Tracked: kept although .gitignore matches them or a directory above. */
-    ASSERT_TRUE(manager_found);
-    ASSERT_TRUE(deep_found);
-    ASSERT_TRUE(gen_found);
+    /* Tracked: excluded when .gitignore matches them or a directory above. */
+    ASSERT_FALSE(manager_found);
+    ASSERT_FALSE(deep_found);
+    ASSERT_FALSE(gen_found);
     /* Untracked and ignored: still out, also below the entered directory. */
     ASSERT_FALSE(scratch_found);
     ASSERT_FALSE(build_found);
@@ -1468,7 +1463,7 @@ TEST(discover_generic_dirs_fast_mode) {
     PASS();
 }
 
-TEST(discover_deploy_excluded_full_mode) {
+TEST(discover_deploy_source_full_mode) {
     char *base = th_mktempdir("cbm_disc_deploy");
     ASSERT(base != NULL);
 
@@ -1482,7 +1477,8 @@ TEST(discover_deploy_excluded_full_mode) {
 
     int rc = cbm_discover(base, &opts, &files, &count);
     ASSERT_EQ(rc, 0);
-    ASSERT_EQ(count, 1);
+    ASSERT_EQ(count, 2);
+    ASSERT_TRUE(disc_has(files, count, "deploy/main.go"));
 
     cbm_discover_free(files, count);
     th_cleanup(base);
@@ -1532,72 +1528,72 @@ static int discover_check_cases(const char *base, const discover_case_t *cases, 
     return mismatches;
 }
 
-/* Inside deploy/ and deployed/ discovery indexes deployment and configuration
+/* Inside deployed/ discovery indexes deployment and configuration
  * files, one of each family here, and keeps skipping program source: build
- * copies of source there (discover_deploy_excluded_full_mode) still make no
+ * copies of source there (discover_deploy_source_full_mode) still make no
  * duplicate classes. A file is admitted by its language, never by its
  * folder: a .py beside a chart stays out. Below a JVM source root `deploy` is
  * a package like any other and is indexed in full, as before. */
 TEST(discover_deploy_indexes_config_files_only) {
     static const discover_case_t cases[] = {
-        {"deploy/k8s/deployment.yaml", "apiVersion: apps/v1\nkind: Deployment\n", CBM_LANG_YAML},
-        {"deploy/k8s/service.json", "{\"apiVersion\": \"v1\", \"kind\": \"Service\"}\n",
+        {"deployed/k8s/deployment.yaml", "apiVersion: apps/v1\nkind: Deployment\n", CBM_LANG_YAML},
+        {"deployed/k8s/service.json", "{\"apiVersion\": \"v1\", \"kind\": \"Service\"}\n",
          CBM_LANG_JSON},
-        {"deploy/overlays/prod/kustomization.yaml", "resources:\n  - ../../k8s\n",
+        {"deployed/overlays/prod/kustomization.yaml", "resources:\n  - ../../k8s\n",
          CBM_LANG_KUSTOMIZE},
-        {"deploy/chart/Chart.yaml", "apiVersion: v2\nname: web\nversion: 0.1.0\n", CBM_LANG_YAML},
-        {"deploy/chart/templates/deployment.yaml", "kind: Deployment\n", CBM_LANG_YAML},
-        {"deploy/chart/templates/_helpers.tpl", "{{- define \"web.name\" -}}web{{- end }}\n",
+        {"deployed/chart/Chart.yaml", "apiVersion: v2\nname: web\nversion: 0.1.0\n", CBM_LANG_YAML},
+        {"deployed/chart/templates/deployment.yaml", "kind: Deployment\n", CBM_LANG_YAML},
+        {"deployed/chart/templates/_helpers.tpl", "{{- define \"web.name\" -}}web{{- end }}\n",
          CBM_LANG_GOTEMPLATE},
-        {"deploy/terraform/main.tf", "resource \"null_resource\" \"x\" {}\n", CBM_LANG_HCL},
-        {"deploy/packer/image.pkr.hcl", "source \"null\" \"x\" {}\n", CBM_LANG_HCL},
-        {"deploy/Dockerfile", "FROM alpine:3.20\n", CBM_LANG_DOCKERFILE},
-        {"deploy/docker-compose.yml", "services:\n  web:\n    image: alpine\n", CBM_LANG_YAML},
-        {"deploy/install.sh", "kubectl apply -f k8s\n", CBM_LANG_BASH},
-        {"deploy/bootstrap", "#!/bin/bash\necho up\n", CBM_LANG_BASH},
-        {"deploy/prod.env", "MODE=prod\n", CBM_LANG_DOTENV},
+        {"deployed/terraform/main.tf", "resource \"null_resource\" \"x\" {}\n", CBM_LANG_HCL},
+        {"deployed/packer/image.pkr.hcl", "source \"null\" \"x\" {}\n", CBM_LANG_HCL},
+        {"deployed/Dockerfile", "FROM alpine:3.20\n", CBM_LANG_DOCKERFILE},
+        {"deployed/docker-compose.yml", "services:\n  web:\n    image: alpine\n", CBM_LANG_YAML},
+        {"deployed/install.sh", "kubectl apply -f k8s\n", CBM_LANG_BASH},
+        {"deployed/bootstrap", "#!/bin/bash\necho up\n", CBM_LANG_BASH},
+        {"deployed/prod.env", "MODE=prod\n", CBM_LANG_DOTENV},
         {"deployed/stack/main.tf", "variable \"x\" {}\n", CBM_LANG_HCL},
         {"deployed/.env.production", "MODE=prod\n", CBM_LANG_DOTENV},
         /* the registry's build and configuration languages */
-        {"deploy/Makefile", "deploy:\n\tkubectl apply -f k8s\n", CBM_LANG_MAKEFILE},
-        {"deploy/cmake/CMakeLists.txt", "project(web)\n", CBM_LANG_CMAKE},
-        {"deploy/config.toml", "[server]\nport = 8080\n", CBM_LANG_TOML},
-        {"deploy/app.ini", "[app]\nmode = prod\n", CBM_LANG_INI},
-        {"deploy/nginx/nginx.conf", "worker_processes = 2\n", CBM_LANG_INI},
+        {"deployed/Makefile", "deploy:\n\tkubectl apply -f k8s\n", CBM_LANG_MAKEFILE},
+        {"deployed/cmake/CMakeLists.txt", "project(web)\n", CBM_LANG_CMAKE},
+        {"deployed/config.toml", "[server]\nport = 8080\n", CBM_LANG_TOML},
+        {"deployed/app.ini", "[app]\nmode = prod\n", CBM_LANG_INI},
+        {"deployed/nginx/nginx.conf", "worker_processes = 2\n", CBM_LANG_INI},
         /* the other configuration and infrastructure languages */
-        {"deploy/app.properties", "server.port=8080\n", CBM_LANG_PROPERTIES},
-        {"deploy/web.xml", "<web-app></web-app>\n", CBM_LANG_XML},
-        {"deploy/settings.json5", "{port: 8080}\n", CBM_LANG_JSON5},
-        {"deploy/stack.jsonnet", "{ port: 8080 }\n", CBM_LANG_JSONNET},
-        {"deploy/templates/app.conf.j2", "port = {{ port }}\n", CBM_LANG_JINJA2},
-        {"deploy/main.bicep", "param location string\n", CBM_LANG_BICEP},
-        {"deploy/shell.nix", "{ pkgs }: pkgs.mkShell {}\n", CBM_LANG_NIX},
-        {"deploy/site.pp", "node default {}\n", CBM_LANG_PUPPET},
-        {"deploy/config.pkl", "port = 8080\n", CBM_LANG_PKL},
+        {"deployed/app.properties", "server.port=8080\n", CBM_LANG_PROPERTIES},
+        {"deployed/web.xml", "<web-app></web-app>\n", CBM_LANG_XML},
+        {"deployed/settings.json5", "{port: 8080}\n", CBM_LANG_JSON5},
+        {"deployed/stack.jsonnet", "{ port: 8080 }\n", CBM_LANG_JSONNET},
+        {"deployed/templates/app.conf.j2", "port = {{ port }}\n", CBM_LANG_JINJA2},
+        {"deployed/main.bicep", "param location string\n", CBM_LANG_BICEP},
+        {"deployed/shell.nix", "{ pkgs }: pkgs.mkShell {}\n", CBM_LANG_NIX},
+        {"deployed/site.pp", "node default {}\n", CBM_LANG_PUPPET},
+        {"deployed/config.pkl", "port = 8080\n", CBM_LANG_PKL},
         /* the rest of the shell family */
-        {"deploy/run.ps1", "Write-Host up\n", CBM_LANG_POWERSHELL},
-        {"deploy/setup.fish", "echo up\n", CBM_LANG_FISH},
+        {"deployed/run.ps1", "Write-Host up\n", CBM_LANG_POWERSHELL},
+        {"deployed/setup.fish", "echo up\n", CBM_LANG_FISH},
         /* dropped: SQL, Groovy, and the dependency manifests the package-map
          * walk skips there (by name, whatever their language) */
-        {"deploy/schema.sql", "CREATE TABLE users (id int);\n", CBM_LANG_COUNT},
-        {"deploy/pipeline.groovy", "def run() {}\n", CBM_LANG_COUNT},
-        {"deploy/requirements.txt", "ansible==9.0\n", CBM_LANG_COUNT},
-        {"deploy/tool/go.mod", "module example.com/tool\n", CBM_LANG_COUNT},
-        {"deploy/tool/Cargo.toml", "[package]\nname = \"tool\"\n", CBM_LANG_COUNT},
-        {"deploy/tool/pyproject.toml", "[project]\nname = \"tool\"\n", CBM_LANG_COUNT},
-        {"deploy/tool/pom.xml", "<project></project>\n", CBM_LANG_COUNT},
-        {"deploy/tool/pubspec.yaml", "name: tool\n", CBM_LANG_COUNT},
+        {"deployed/schema.sql", "CREATE TABLE users (id int);\n", CBM_LANG_COUNT},
+        {"deployed/pipeline.groovy", "def run() {}\n", CBM_LANG_COUNT},
+        {"deployed/requirements.txt", "ansible==9.0\n", CBM_LANG_COUNT},
+        {"deployed/tool/go.mod", "module example.com/tool\n", CBM_LANG_COUNT},
+        {"deployed/tool/Cargo.toml", "[package]\nname = \"tool\"\n", CBM_LANG_COUNT},
+        {"deployed/tool/pyproject.toml", "[project]\nname = \"tool\"\n", CBM_LANG_COUNT},
+        {"deployed/tool/pom.xml", "<project></project>\n", CBM_LANG_COUNT},
+        {"deployed/tool/pubspec.yaml", "name: tool\n", CBM_LANG_COUNT},
         /* the same names outside: indexed, so the rule is what drops them */
         {"ops/schema.sql", "CREATE TABLE users (id int);\n", CBM_LANG_SQL},
         {"ops/Cargo.toml", "[package]\nname = \"ops\"\n", CBM_LANG_TOML},
         {"ops/pom.xml", "<project></project>\n", CBM_LANG_XML},
         /* program source stays out, wherever it sits below the directory; each
          * has a configuration file beside it, so its directory is walked */
-        {"deploy/main.go", "package deploy\n", CBM_LANG_COUNT},
-        {"deploy/chart/plugin.py", "def hook():\n    pass\n", CBM_LANG_COUNT},
-        {"deploy/lib/App.java", "class App {}\n", CBM_LANG_COUNT},
-        {"deploy/lib/replicas.json", "{\"replicas\": 2}\n", CBM_LANG_JSON},
-        {"deploy/run", "#!/usr/bin/env python3\nprint(1)\n", CBM_LANG_COUNT},
+        {"deployed/main.go", "package deploy\n", CBM_LANG_COUNT},
+        {"deployed/chart/plugin.py", "def hook():\n    pass\n", CBM_LANG_COUNT},
+        {"deployed/lib/App.java", "class App {}\n", CBM_LANG_COUNT},
+        {"deployed/lib/replicas.json", "{\"replicas\": 2}\n", CBM_LANG_JSON},
+        {"deployed/run", "#!/usr/bin/env python3\nprint(1)\n", CBM_LANG_COUNT},
         {"deployed/web/index.ts", "export class Web {}\n", CBM_LANG_COUNT},
         {"deployed/web/Dockerfile", "FROM nginx:1.27\n", CBM_LANG_DOCKERFILE},
         /* the same program files outside: indexed, so the rule is what drops them */
@@ -1606,7 +1602,7 @@ TEST(discover_deploy_indexes_config_files_only) {
         {"src/App.java", "class App {}\n", CBM_LANG_JAVA},
         {"src/run", "#!/usr/bin/env python3\nprint(1)\n", CBM_LANG_PYTHON},
         {"web/index.ts", "export class Web {}\n", CBM_LANG_TYPESCRIPT},
-        {"src/main/java/com/acme/deploy/Tool.java", "package com.acme.deploy;\nclass Tool {}\n",
+        {"src/main/java/com/acme/deployed/Tool.java", "package com.acme.deploy;\nclass Tool {}\n",
          CBM_LANG_JAVA},
     };
     char *base = th_mktempdir("cbm_disc_deploy_cfg");
@@ -1624,19 +1620,19 @@ TEST(discover_deploy_indexes_config_files_only) {
     int ignored_total = 0;
     int rc = cbm_discover_ex2(base, &opts, &files, &count, &excluded, &excluded_count, &ignored,
                               &ignored_count, &ignored_total);
-    static const char *const dropped[] = {"deploy/main.go",
-                                          "deploy/chart/plugin.py",
-                                          "deploy/lib/App.java",
-                                          "deploy/run",
+    static const char *const dropped[] = {"deployed/main.go",
+                                          "deployed/chart/plugin.py",
+                                          "deployed/lib/App.java",
+                                          "deployed/run",
                                           "deployed/web/index.ts",
-                                          "deploy/schema.sql",
-                                          "deploy/pipeline.groovy",
-                                          "deploy/requirements.txt",
-                                          "deploy/tool/go.mod",
-                                          "deploy/tool/Cargo.toml",
-                                          "deploy/tool/pyproject.toml",
-                                          "deploy/tool/pom.xml",
-                                          "deploy/tool/pubspec.yaml"};
+                                          "deployed/schema.sql",
+                                          "deployed/pipeline.groovy",
+                                          "deployed/requirements.txt",
+                                          "deployed/tool/go.mod",
+                                          "deployed/tool/Cargo.toml",
+                                          "deployed/tool/pyproject.toml",
+                                          "deployed/tool/pom.xml",
+                                          "deployed/tool/pubspec.yaml"};
     int recorded = 0;
     for (size_t d = 0; d < sizeof(dropped) / sizeof(dropped[0]); d++) {
         for (int i = 0; i < ignored_count; i++) {
@@ -3018,6 +3014,52 @@ TEST(st_structured_text_indexed) {
 
 /* ── Suite ─────────────────────────────────────────────────────── */
 
+#ifdef __linux__
+/* Drive actual inotify events through the resident inventory, including
+ * enough replacements to cross several periodic reconciliation windows. */
+TEST(discover_watcher_sustained_replay) {
+    char *base = th_mktempdir("cbm_watch_replay");
+    ASSERT_NOT_NULL(base);
+    ASSERT_EQ(th_write_file(TH_PATH(base, ".gitignore"), "ignored*.cc\n"), 0);
+    for (int i = 0; i < 160; i++) {
+        char name[160];
+        snprintf(name, sizeof(name), "ignored-%090d.cc", i);
+        ASSERT_EQ(th_write_file(TH_PATH(base, name), "int ignored;"), 0);
+    }
+    cbm_userconfig_t *cfg = cbm_userconfig_load_with_source(base);
+    ASSERT_NOT_NULL(cfg);
+    cbm_set_user_lang_config(cfg);
+    cbm_discover_worker_prepare(true);
+    cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL, .release_headers = true,
+                                .workspace_only = true, .watcher = true};
+    for (int i = 0; i <= 2048; i++) {
+        ASSERT_EQ(th_write_file(TH_PATH(base, "live.cc"), i % 2 ? "int a;" : "int longer;"), 0);
+        if (i == 1025) ASSERT_EQ(th_write_file(TH_PATH(base, "other.cc"), "int other;"), 0);
+        if (i) ASSERT(cbm_discover_worker_pending(base));
+        cbm_file_info_t *files = NULL;
+        char **excluded = NULL;
+        cbm_ignored_file_t *ignored = NULL;
+        int n = 0, nex = 0, ni = 0, total = 0;
+        ASSERT_EQ(cbm_discover_ex2(base, &opts, &files, &n, &excluded, &nex,
+                                   &ignored, &ni, &total), 0);
+        ASSERT_EQ(n, i >= 1025 ? 2 : 1);
+        ASSERT(total >= 160);
+        bool current = false;
+        for (int j = 0; j < n; j++)
+            if (!strcmp(files[j].rel_path, "live.cc"))
+                current = files[j].size == (i % 2 ? 6 : 11);
+        ASSERT(current);
+        cbm_discover_free(files, n);
+        cbm_discover_free_excluded(excluded, nex);
+        cbm_discover_free_ignored(ignored, ni);
+    }
+    cbm_set_user_lang_config(NULL);
+    cbm_userconfig_free(cfg);
+    th_cleanup(base);
+    PASS();
+}
+#endif
+
 SUITE(discover) {
     RUN_TEST(discover_prunes_the_cache_tree);
     /* Directory skip — always */
@@ -3032,7 +3074,7 @@ SUITE(discover) {
     RUN_TEST(skip_vendor);
     RUN_TEST(skip_vendored);
     RUN_TEST(skip_terraform);
-    RUN_TEST(skip_coverage);
+    RUN_TEST(include_coverage);
     RUN_TEST(skip_idea);
     RUN_TEST(skip_claude);
 
@@ -3140,7 +3182,7 @@ SUITE(discover) {
     RUN_TEST(discover_missing_global_excludes_is_noop);
     RUN_TEST(discover_cbmignore_negates_global_ignore);
     RUN_TEST(discover_gitignore_dir_excluded_issue234);
-    RUN_TEST(discover_gitignore_never_hides_tracked_files);
+    RUN_TEST(discover_gitignore_matches_git_no_index);
     RUN_TEST(discover_max_file_size);
     RUN_TEST(discover_null_path);
     RUN_TEST(discover_nonexistent_path);
@@ -3155,7 +3197,7 @@ SUITE(discover) {
     RUN_TEST(discover_new_ignore_patterns);
     RUN_TEST(discover_generic_dirs_full_mode);
     RUN_TEST(discover_generic_dirs_fast_mode);
-    RUN_TEST(discover_deploy_excluded_full_mode);
+    RUN_TEST(discover_deploy_source_full_mode);
     RUN_TEST(discover_deploy_indexes_config_files_only);
     RUN_TEST(discover_env_skipped_only_as_virtualenv);
     RUN_TEST(discover_env_venv_marker_through_symlink_not_followed);
@@ -3201,4 +3243,7 @@ SUITE(discover) {
 
     /* A symlink must not abort a bounded count (auto-index admission, #1803) */
     RUN_TEST(discover_count_bounded_survives_a_symlink);
+#ifdef __linux__
+    RUN_TEST(discover_watcher_sustained_replay);
+#endif
 }

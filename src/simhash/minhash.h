@@ -99,6 +99,15 @@ typedef struct {
 cbm_lsh_index_t *cbm_lsh_new(void);
 
 /* Insert an entry into the LSH index. */
+/* A repair selects buckets with the identical hash (including collisions)
+ * used by insertion. The mask does not apply the query size cutoff. */
+typedef struct cbm_lsh_mask cbm_lsh_mask_t;
+cbm_lsh_mask_t *cbm_lsh_mask_new(void);
+void cbm_lsh_mask_free(cbm_lsh_mask_t *mask);
+void cbm_lsh_mark(cbm_lsh_mask_t *mask, const cbm_minhash_t *fp);
+bool cbm_lsh_intersects(const cbm_lsh_mask_t *mask, const cbm_minhash_t *fp);
+bool cbm_lsh_insert_selected(cbm_lsh_index_t *idx, const cbm_lsh_entry_t *entry,
+                             const cbm_lsh_mask_t *mask);
 void cbm_lsh_insert(cbm_lsh_index_t *idx, const cbm_lsh_entry_t *entry);
 
 /* Query candidates similar to the given fingerprint.

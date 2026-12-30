@@ -17,6 +17,7 @@
 #include "pipeline/pipeline_internal.h"
 #include "graph_buffer/graph_buffer.h"
 #include "semantic/semantic.h"
+#include "pipeline/model_cache.h"
 #include "semantic/ast_profile.h"
 #include "simhash/minhash.h"
 #include "foundation/hash_table.h"
@@ -30,6 +31,9 @@
 #include "foundation/platform.h"
 #include "foundation/profile.h"
 
+#if defined(__SSE2__) && !defined(__FMA__)
+#include <emmintrin.h>
+#endif
 #include <ctype.h>
 #include <float.h>
 #include <math.h>
@@ -37,6 +41,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
@@ -64,7 +69,7 @@ enum {
 #define PSE_UNIT_POS 1.0F
 #define PSE_INT8_MAX 127.0F
 #define PSE_ROUND_BIAS 0.5F
-#define PSE_FLOW_WEIGHT 0.01F
+#define PSE_FLOW_WEIGHT CBM_MODEL_TOKEN_FLOOR
 #define PSE_ONE_ULL ((uint64_t)1)
 
 /* ── Deferred edge buffer (thread-local, merged after parallel pass) ── */
@@ -647,6 +652,25 @@ static void tokenize_worker(int worker_id, void *ctx_ptr) {
         }
 
         const cbm_gbuf_node_t *n = tc->node_ptrs[f];
+        cbm_model_cache_t *cache = cbm_gbuf_model(tc->gbuf);
+        if (cache && cache->loaded) {
+            cbm_model_doc_t *d = cache->ordered ? cache->ordered[f] :
+                                 cbm_ht_get(cache->docs, n->qualified_name);
+            if (d && !d->dirty) {
+                char *saved[CBM_SEM_MAX_TOKENS];
+                char *word = d->tokens;
+                for (int i = 0; i < d->features.count; i++) {
+                    saved[i] = word;
+                    word += strlen(word)+1;
+                }
+                tok_buf_t *b = &tc->bufs[worker_id];
+                tc->tok_worker[f] = worker_id;
+                tc->tok_off[f] = b->count;
+                tc->token_counts[f] = tok_buf_append(b, saved, d->features.count) ?
+                                      d->features.count : 0;
+                continue;
+            }
+        }
         /* Tokenize into a per-call scratch slice, intern, then append the
          * surviving pointers to this worker's buffer. The strings are owned by
          * the worker's intern pool (or by the buffer until interned). */
@@ -683,6 +707,7 @@ typedef struct {
     const size_t *offsets; /* function f = all_tokens[offsets[f] ..] */
     int *token_counts;
     cbm_sem_corpus_t *corpus;
+    cbm_model_cache_t *cache;
     uint8_t *qvecs; /* output: pre-quantized int8 vectors [func_count * CBM_SEM_DIM] */
     int func_count;
     _Atomic int next_idx;
@@ -726,8 +751,9 @@ static void vec_build_worker(int worker_id, void *ctx_ptr) {
          * about every token, and asking by name cost a hash lookup plus a
          * strtol per question -- three per token (35 M repeated lookups of an
          * unchanged table on the Go corpus, waste sanitizer 2026-09-17). */
-        int *token_index = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)tc * sizeof(int));
-        for (int t = 0; token_index && t < tc; t++) {
+        int *token_index = vc->cache ? vc->cache->ordered[f]->ids :
+            cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)tc * sizeof(int));
+        for (int t = 0; !vc->cache && token_index && t < tc; t++) {
             token_index[t] = cbm_sem_corpus_token_index(vc->corpus, tokens[t]);
         }
 
@@ -739,6 +765,25 @@ static void vec_build_worker(int worker_id, void *ctx_ptr) {
         vc->funcs[f].tfidf_weights = weights;
         vc->funcs[f].tfidf_len = tfidf_len;
 
+        /* A change to N invalidates every weight. Otherwise a saved sum is
+         * exact iff the sequence and all constituent vectors/DFs agree. */
+        cbm_model_doc_t *doc = vc->cache ? vc->cache->ordered[f] : NULL;
+        if (doc && !doc->dirty && vc->cache->count == vc->cache->previous_count && token_index) {
+            bool same = true;
+            for (int t = 0; t < tc && same; t++)
+                same = !cbm_sem_corpus_changed(vc->corpus, token_index[t]);
+            /* A touched term can change the stable order of sparse dot
+             * products even when its vector and frequency are unchanged. */
+            for (int t = 0; t < tc && same && !doc->rescore; t++) {
+                cbm_model_term_t *term = vc->cache->by_index[token_index[t]];
+                doc->rescore = !term || term->state.dirty;
+            }
+            if (same) {
+                doc->reuse_vector = true;
+                vc->funcs[f].ri_code = doc->code.ri;
+                continue;
+            }
+        }
         /* RI vector: sum of enriched token vectors weighted by IDF. Built in a
          * LOCAL dense buffer; only the quantized code is retained per func
          * (the resident dense floats were ~9.4 GB on the kernel). */
@@ -746,7 +791,7 @@ static void vec_build_worker(int worker_id, void *ctx_ptr) {
         memset(&ri_dense, 0, sizeof(cbm_sem_vec_t));
         pse_token_src_t src = {.corpus = vc->corpus, .tokens = tokens, .token_index = token_index};
         (void)cbm_sem_compose(&ri_dense, tc, pse_corpus_token, &src);
-        cbm_free(CBM_MEM_CLASS_SEMANTIC, token_index);
+        if (!vc->cache) cbm_free(CBM_MEM_CLASS_SEMANTIC, token_index);
         cbm_sem_normalize(&ri_dense);
         cbm_rsq_encode(ri_dense.v, &vc->funcs[f].ri_code);
 
@@ -774,18 +819,19 @@ enum {
     SEM_BUCKET_COUNT = 65536,
     SEM_BUCKET_MASK = 65535,
     SEM_BUCKET_CAP_INIT = 16,
-    SEM_MAX_CANDIDATES = 200,
+    SEM_MAX_CANDIDATES = CBM_MODEL_CANDIDATE_LIMIT,
 };
 
 /* Row of a hyperplane matrix in the ROTATED (quantized) basis: LSH only
  * needs signs of dots against random directions, and a random direction in
  * the rotated basis is as random as one in the original — so signatures are
  * computed from dequantized codes without keeping dense originals. */
-typedef float hyperplane_row_t[CBM_RSQ_DIM];
+typedef float hyperplane_row_t[NUM_HYPERPLANES];
 
 typedef struct {
     cbm_sem_func_t *funcs;
     uint64_t *signatures;
+    cbm_model_cache_t *cache;
     hyperplane_row_t *hyperplanes;
     int func_count;
     _Atomic int next_idx;
@@ -800,17 +846,46 @@ static void sig_build_worker(int worker_id, void *ctx_ptr) {
             break;
         }
 
+        if (sc->cache) {
+            cbm_model_doc_t *d = sc->cache->ordered[f];
+            if (!d->dirty &&
+                !memcmp(&d->code.ri, &sc->funcs[f].ri_code, sizeof(d->code.ri))) {
+                sc->signatures[f] = d->code.signature;
+                continue;
+            }
+
+        }
         float dec[CBM_RSQ_DIM];
         cbm_rsq_decode(&sc->funcs[f].ri_code, dec);
         uint64_t sig = 0;
-        for (int h = 0; h < NUM_HYPERPLANES; h++) {
-            float dot = 0.0F;
-            for (int d = 0; d < CBM_RSQ_DIM; d++) {
-                dot += dec[d] * sc->hyperplanes[h][d];
+        /* SIMD lanes hold independent planes. Each lane accumulates in
+         * the exact original dimension order, without horizontal reductions. */
+        float dots[NUM_HYPERPLANES] = {0};
+#if defined(__SSE2__) && !defined(__FMA__)
+        /* Keep separate multiply and add rounding on the baseline x86
+         * build. Other targets keep their compiler's scalar FP contract. */
+        _Static_assert(NUM_HYPERPLANES % 4 == 0, "four planes per SSE register");
+        for (int d = 0; d < CBM_RSQ_DIM; d++) {
+            __m128 x = _mm_set1_ps(dec[d]);
+            for (int h = 0; h < NUM_HYPERPLANES; h += 4) {
+                __m128 term = _mm_mul_ps(x, _mm_loadu_ps(sc->hyperplanes[d]+h));
+                _mm_storeu_ps(dots+h, _mm_add_ps(_mm_loadu_ps(dots+h), term));
             }
-            if (dot > 0.0F) {
+        }
+#else
+        for (int d = 0; d < CBM_RSQ_DIM; d++)
+            for (int h = 0; h < NUM_HYPERPLANES; h++)
+                dots[h] += dec[d] * sc->hyperplanes[d][h];
+#endif
+        for (int h = 0; h < NUM_HYPERPLANES; h++) {
+            if (dots[h] > 0.0F) {
                 sig |= (PSE_ONE_ULL << h);
             }
+        }
+        if (sc->cache) {
+            cbm_model_doc_t *d = sc->cache->ordered[f];
+            d->code_changed = true;
+            d->code.ri = sc->funcs[f].ri_code;
         }
         sc->signatures[f] = sig;
     }
@@ -819,19 +894,24 @@ static void sig_build_worker(int worker_id, void *ctx_ptr) {
 /* ── Parallel Phase 6: Score candidates + collect edges ──────────── */
 
 typedef struct {
+    int *items;
+    int count;
+    int cap;
+    int previous;
+    bool needed, changed;
+} sem_bucket_t;
+
+typedef struct {
     cbm_sem_func_t *funcs;
     uint64_t *signatures;
+    cbm_model_cache_t *model;
     int *edge_counts; /* budget applied sequentially in phase6b (determinism) */
     cbm_sem_config_t cfg;
     float record_floor; /* kept from here up; under the threshold: signals dump only */
     int func_count;
 
     /* LSH buckets (read-only during scoring) */
-    struct {
-        int *items;
-        int count;
-        int cap;
-    } **band_buckets;
+    sem_bucket_t **band_buckets;
 
     /* Per-worker edge buffer */
     deferred_edge_buf_t *worker_bufs;
@@ -914,10 +994,21 @@ static int score_collect_candidates(score_ctx_t *sc, int i, score_seen_t *seen, 
  * the budget is applied afterwards in one sequential pass over the pairs in
  * canonical (i, candidate-rank) order. */
 static void score_try_emit(score_ctx_t *sc, int i, int j, int c, deferred_edge_buf_t *my_buf) {
-    if (strcmp(sc->funcs[i].file_ext, sc->funcs[j].file_ext) != 0) {
-        return;
+    cbm_model_doc_t *src = sc->model ? sc->model->ordered[i] : NULL;
+    cbm_model_doc_t *dst = sc->model ? sc->model->ordered[j] : NULL;
+    bool matching = src && c < src->previous_pairs && src->previous[c].slot == dst->features.slot;
+    bool reusable = matching && !src->rescore && !dst->rescore && sc->model->same_config;
+    float score = -1.0F;
+    bool compatible = !strcmp(sc->funcs[i].file_ext, sc->funcs[j].file_ext);
+    if (compatible)
+        score = reusable ? src->previous[c].score :
+                cbm_sem_combined_score(&sc->funcs[i], &sc->funcs[j], &sc->cfg);
+    if (src && src->pairs) {
+        src->pairs[c].slot = dst->features.slot;
+        src->pairs[c].score = score;
+        if (!matching || src->dirty || dst->dirty || src->previous[c].score != score) src->changed_pairs = true;
     }
-    float score = cbm_sem_combined_score(&sc->funcs[i], &sc->funcs[j], &sc->cfg);
+    if (!compatible) return;
     if (score < sc->record_floor) {
         return;
     }
@@ -942,7 +1033,25 @@ static void score_worker(int worker_id, void *ctx_ptr) {
         }
         seen->current = i + SKIP_ONE;
         int candidates[SEM_MAX_CANDIDATES];
-        int cand_count = score_collect_candidates(sc, i, seen, candidates, SEM_MAX_CANDIDATES);
+        cbm_model_doc_t *doc = sc->model ? sc->model->ordered[i] : NULL;
+        int cand_count = 0;
+        if (doc && !doc->candidates_dirty && doc->previous_pairs <= SEM_MAX_CANDIDATES) {
+            for (; cand_count < doc->previous_pairs; cand_count++) {
+                int j = sc->model->ordinal[doc->previous[cand_count].slot] - 1;
+                if (j <= i) {
+                    doc->candidates_dirty = true;
+                    break;
+                }
+                candidates[cand_count] = j;
+            }
+        }
+        if (!doc || doc->candidates_dirty)
+            cand_count = score_collect_candidates(sc, i, seen, candidates, SEM_MAX_CANDIDATES);
+        if (doc) {
+            doc->pair_count = cand_count;
+            doc->changed_pairs = doc->previous_pairs != cand_count || !sc->model->same_config;
+            if (cand_count) doc->pairs = calloc((size_t)cand_count, sizeof(*doc->pairs));
+        }
         for (int c = 0; c < cand_count; c++) {
             score_try_emit(sc, i, candidates[c], c, my_buf);
         }
@@ -974,26 +1083,43 @@ static void collect_worker(int worker_id, void *ctx_ptr) {
         }
         for (int i = f; i < end; i++) {
             const cbm_gbuf_node_t *n = cc->node_ptrs[i];
-            decode_minhash(n->properties_json, &cc->funcs[i]);
-            decode_struct_profile(n->properties_json, cc->funcs[i].struct_profile);
+            cbm_model_cache_t *cache = cbm_gbuf_model(cc->gbuf);
+            cbm_model_doc_t *doc = cache && cache->ordered ? cache->ordered[i] :
+                cache && cache->loaded ? cbm_ht_get(cache->docs, n->qualified_name) : NULL;
+            cbm_sem_func_t *fn = &cc->funcs[i];
+            if (doc && !doc->dirty) {
+                fn->api_code = doc->features.api;
+                fn->type_code = doc->features.type;
+                fn->deco_code = doc->features.decorator;
+                fn->has_minhash = doc->features.has_minhash;
+                memcpy(fn->minhash, doc->features.minhash, sizeof(fn->minhash));
+                memcpy(fn->struct_profile, doc->features.profile, sizeof(fn->struct_profile));
+                continue;
+            }
+            decode_minhash(n->properties_json, fn);
+            decode_struct_profile(n->properties_json, fn->struct_profile);
             cbm_sem_vec_t tmp_vec;
             build_api_vec(cc->gbuf, n->id, &tmp_vec);
-            cbm_rsq_encode(tmp_vec.v, &cc->funcs[i].api_code);
+            cbm_rsq_encode(tmp_vec.v, &fn->api_code);
             build_type_vec(n->properties_json, &tmp_vec);
-            cbm_rsq_encode(tmp_vec.v, &cc->funcs[i].type_code);
+            cbm_rsq_encode(tmp_vec.v, &fn->type_code);
             build_deco_vec(n->properties_json, &tmp_vec);
-            cbm_rsq_encode(tmp_vec.v, &cc->funcs[i].deco_code);
+            cbm_rsq_encode(tmp_vec.v, &fn->deco_code);
+            if (doc) {
+                doc->features.api = fn->api_code;
+                doc->features.type = fn->type_code;
+                doc->features.decorator = fn->deco_code;
+                doc->features.has_minhash = fn->has_minhash;
+                memcpy(doc->features.minhash, fn->minhash, sizeof(fn->minhash));
+                memcpy(doc->features.profile, fn->struct_profile, sizeof(fn->struct_profile));
+            }
         }
     }
 }
 
 /* ── Phase helpers (keep cbm_pipeline_pass_semantic_edges complexity low) ── */
 
-typedef struct {
-    int *items;
-    int count;
-    int cap;
-} sem_bucket_t;
+
 
 /* Canonical node order: by qualified name (unique per node), id tie-break
  * for defensiveness. Gives the semantic pass a stable, content-derived input
@@ -1024,8 +1150,16 @@ static int phase1_scan_functions(cbm_gbuf_t *gbuf, cbm_sem_func_t **out_funcs,
     const cbm_gbuf_node_t **node_ptrs = NULL;
     int func_count = 0;
     int func_cap = 0;
+    cbm_model_cache_t *cache = cbm_gbuf_model(gbuf);
+    bool ordered = cache && cache->projection.functions;
+    if (ordered) {
+        func_count = cache->projection.num_functions;
+        node_ptrs = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)func_count*sizeof(*node_ptrs));
+        if (!node_ptrs) return 0;
+        memcpy(node_ptrs, cache->projection.functions, (size_t)func_count*sizeof(*node_ptrs));
+    }
     const char *labels[] = {"Function", "Method", NULL};
-    for (int li = 0; labels[li]; li++) {
+    for (int li = 0; !ordered && labels[li]; li++) {
         const cbm_gbuf_node_t **nodes = NULL;
         int node_count = 0;
         if (cbm_gbuf_find_by_label(gbuf, labels[li], &nodes, &node_count) != 0) {
@@ -1039,12 +1173,6 @@ static int phase1_scan_functions(cbm_gbuf_t *gbuf, cbm_sem_func_t **out_funcs,
             }
             if (func_count >= func_cap) {
                 int new_cap = func_cap < MAX_FUNCS_INIT ? MAX_FUNCS_INIT : func_cap * GROW;
-                cbm_sem_func_t *grown = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, funcs,
-                                                    (size_t)new_cap * sizeof(cbm_sem_func_t));
-                if (!grown) {
-                    break;
-                }
-                funcs = grown;
                 const cbm_gbuf_node_t **np_grown = cbm_realloc(
                     CBM_MEM_CLASS_SEMANTIC, node_ptrs, (size_t)new_cap * sizeof(cbm_gbuf_node_t *));
                 if (!np_grown) {
@@ -1053,10 +1181,6 @@ static int phase1_scan_functions(cbm_gbuf_t *gbuf, cbm_sem_func_t **out_funcs,
                 node_ptrs = np_grown;
                 func_cap = new_cap;
             }
-            memset(&funcs[func_count], 0, sizeof(cbm_sem_func_t));
-            funcs[func_count].node_id = nodes[i]->id;
-            funcs[func_count].file_path = nodes[i]->file_path;
-            funcs[func_count].file_ext = file_ext(nodes[i]->file_path);
             node_ptrs[func_count] = nodes[i];
             func_count++;
         }
@@ -1071,8 +1195,12 @@ static int phase1_scan_functions(cbm_gbuf_t *gbuf, cbm_sem_func_t **out_funcs,
      * filled in later phases, so no 12.7 KB structs are moved.
      * A graph with no Function/Method nodes never allocates node_ptrs, and
      * qsort's base is declared nonnull (glibc), so skip the sort outright. */
-    if (func_count > 0) {
+    if (!ordered && func_count > 0) {
         qsort(node_ptrs, (size_t)func_count, sizeof(node_ptrs[0]), cmp_node_ptr_by_qn);
+    }
+    if (func_count) {
+        funcs = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, (size_t)func_count * sizeof(*funcs));
+        if (!funcs) { cbm_free(CBM_MEM_CLASS_SEMANTIC, node_ptrs); return 0; }
     }
     for (int k = 0; k < func_count; k++) {
         funcs[k].node_id = node_ptrs[k]->id;
@@ -1087,15 +1215,63 @@ static int phase1_scan_functions(cbm_gbuf_t *gbuf, cbm_sem_func_t **out_funcs,
 /* Phase 5c: partition functions into LSH buckets by their signature bands.
  * Sequential because each bucket grows its `items` array via realloc. */
 static void phase5c_build_lsh_buckets(const uint64_t *signatures, int func_count,
-                                      sem_bucket_t **band_buckets) {
+                                      sem_bucket_t **band_buckets, cbm_model_cache_t *cache) {
+    bool needed[SEM_LSH_BANDS][16] = {0};
+    /* Update band occupancy from old/new signatures before enumerating
+     * members. Saturated buckets cannot admit candidates. A shrinking bucket
+     * automatically repopulates in canonical order on crossing the limit. */
+    if (cache) {
+        sem_bucket_t *mapped[SEM_LSH_BANDS][16];
+        for (int f = 0; f < func_count; f++) {
+            cbm_model_doc_t *d = cache->ordered[f];
+            d->candidates_dirty = d->dirty || !cache->loaded || d->code.signature != signatures[f];
+            cbm_model_signature(cache, f, signatures[f]);
+        }
+        /* Values can collide. Aggregate both generations by physical bucket.
+         * Changes inside a bucket suppressed in both generations are invisible
+         * to members that kept their signatures. Crossing the limit is not. */
+        for (int b = 0; b < SEM_LSH_BANDS; b++) {
+            for (uint32_t v = 0; v < 16; v++) {
+                uint64_t h = XXH3_64bits_withSeed(&v, sizeof(v), (uint64_t)b);
+                sem_bucket_t *bucket = &band_buckets[b][h & SEM_BUCKET_MASK];
+                mapped[b][v] = bucket;
+                bucket->count += cache->buckets[b][v];
+                bucket->previous += cache->previous_buckets[b][v];
+                bucket->changed |= cache->changed_bands[b][v];
+            }
+        }
+        for (int f = 0; f < func_count; f++) {
+            cbm_model_doc_t *d = cache->ordered[f];
+            d->rescore |= !d->reuse_vector;
+            for (int b = 0; b < SEM_LSH_BANDS; b++) {
+                sem_bucket_t *bucket = mapped[b][(signatures[f] >> (4*b)) & 15];
+                d->candidates_dirty |= bucket->changed &&
+                    (bucket->previous <= SEM_MAX_CANDIDATES || bucket->count <= SEM_MAX_CANDIDATES);
+            }
+            if (d->candidates_dirty)
+                for (int b = 0; b < SEM_LSH_BANDS; b++)
+                    mapped[b][(signatures[f] >> (4*b)) & 15]->needed = true;
+        }
+        for (int b = 0; b < SEM_LSH_BANDS; b++) {
+            for (int v = 0; v < 16; v++) {
+                sem_bucket_t *bucket = mapped[b][v];
+                if (bucket->count <= SEM_MAX_CANDIDATES) {
+                    needed[b][v] = bucket->needed;
+                    bucket->count = 0;
+                }
+            }
+        }
+    }
     for (int f = 0; f < func_count; f++) {
         for (int b = 0; b < SEM_LSH_BANDS; b++) {
             int shift = b * SEM_LSH_ROWS;
             uint32_t band_val = (uint32_t)((signatures[f] >> shift) &
                                            ((PSE_ONE_ULL << SEM_LSH_ROWS) - PSE_ONE_ULL));
+            if (cache && !needed[b][band_val]) continue;
             uint64_t bh = XXH3_64bits_withSeed(&band_val, sizeof(band_val), (uint64_t)b);
             uint32_t bucket_idx = (uint32_t)(bh & SEM_BUCKET_MASK);
             sem_bucket_t *bucket = &band_buckets[b][bucket_idx];
+            if (cache && bucket->count > SEM_MAX_CANDIDATES) continue;
             if (bucket->count >= bucket->cap) {
                 int nc =
                     bucket->cap < SEM_BUCKET_CAP_INIT ? SEM_BUCKET_CAP_INIT : bucket->cap * GROW;
@@ -1155,6 +1331,45 @@ static void pair_signals_line(FILE *f, const cbm_gbuf_t *gbuf, const cbm_sem_fun
         (double)s.struct_profile, (double)s.proximity, de->same_file ? 1 : 0, admitted ? 1 : 0,
         a && a->file_path ? a->file_path : "?", a ? a->start_line : 0, a ? a->end_line : 0,
         b && b->file_path ? b->file_path : "?", b ? b->start_line : 0, b ? b->end_line : 0);
+}
+
+/* A budget can only propagate through eligible edges. Seed both sides
+ * of removed/changed pairs and close over the current connected components.
+ * Unaffected components keep their old winning AND displaced candidates. */
+static int component_root(int *parent, int i) {
+    while (parent[i] != i) {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    return i;
+}
+
+static void admission_components(cbm_model_cache_t *m, const deferred_edge_t *pairs, int n,
+                                  bool *eligible) {
+    int *parent = malloc((size_t)m->count * sizeof(*parent));
+    if (!parent) {
+        for (int i = 0; i < m->count; i++) m->ordered[i]->admission_dirty = true;
+        return;
+    }
+    for (int i = 0; i < m->count; i++) parent[i] = i;
+    for (int k = 0; k < n; k++) {
+        if (!eligible[k]) continue;
+        int a = component_root(parent, pairs[k].i), b = component_root(parent, pairs[k].j);
+        if (a != b) parent[a] = b;
+    }
+    for (cbm_model_doc_t *d = m->documents; d; d = d->next) {
+        if (d->live && !d->changed_pairs) continue;
+        int i = m->ordinal[d->features.slot]-1;
+        if (i >= 0) m->ordered[component_root(parent, i)]->admission_dirty = true;
+        for (int j = 0; j < d->previous_pairs; j++) {
+            int f = m->ordinal[d->previous[j].slot]-1;
+            if (f >= 0) m->ordered[component_root(parent, f)]->admission_dirty = true;
+        }
+    }
+    for (int i = 0; i < m->count; i++)
+        m->ordered[i]->admission_dirty = m->ordered[component_root(parent, i)]->admission_dirty;
+    for (int k = 0; k < n; k++) eligible[k] &= m->ordered[pairs[k].i]->admission_dirty;
+    free(parent);
 }
 
 static int phase6b_merge_edges(cbm_gbuf_t *gbuf, deferred_edge_buf_t *worker_bufs, int worker_count,
@@ -1220,6 +1435,9 @@ static int phase6b_merge_edges(cbm_gbuf_t *gbuf, deferred_edge_buf_t *worker_buf
         fb[e] = pairs[e].j;
         eligible[e] = !pairs[e].below;
     }
+    cbm_model_cache_t *model = cbm_gbuf_model(gbuf);
+    if (model && !model->complete) model = NULL;
+    if (ranked && model) admission_components(model, pairs, n, eligible);
     ranked = ranked && cbm_sem_admit_best_first(scores, fa, fb, eligible, n, max_edges, edge_counts,
                                                 admitted);
     if (!ranked) {
@@ -1229,6 +1447,11 @@ static int phase6b_merge_edges(cbm_gbuf_t *gbuf, deferred_edge_buf_t *worker_buf
     int total_edges = 0;
     for (int e = 0; ranked && e < n; e++) {
         deferred_edge_t *de = &pairs[e];
+        if (model) {
+            cbm_model_doc_t *d = model->ordered[de->i];
+            if (!d->admission_dirty) admitted[e] = d->previous[de->c].admitted;
+            d->pairs[de->c].admitted = admitted[e];
+        }
         if (de->below) {
             if (signals) {
                 pair_signals_line(signals, gbuf, funcs, de, false);
@@ -1280,6 +1503,13 @@ static void phase3c_export_token_vectors(cbm_gbuf_t *gbuf, cbm_sem_corpus_t *cor
         if (!tok || !vec || idf <= PSE_FLOW_WEIGHT) {
             continue;
         }
+        cbm_model_cache_t *model = cbm_gbuf_model(gbuf);
+        if (model && model->by_index) {
+            cbm_model_term_t *term = model->by_index[t];
+            term->exported = true;
+            if (model->loaded && term->was_exported && !term->state.changed &&
+                term->stored_idf == (int)(idf*1000)) continue;
+        }
         uint8_t qvec[CBM_SEM_DIM];
         for (int d = 0; d < CBM_SEM_DIM; d++) {
             float clamped = vec->v[d];
@@ -1291,7 +1521,8 @@ static void phase3c_export_token_vectors(cbm_gbuf_t *gbuf, cbm_sem_corpus_t *cor
             }
             qvec[d] = (uint8_t)(int8_t)(clamped * PSE_INT8_MAX);
         }
-        cbm_gbuf_store_token_vector(gbuf, tok, qvec, CBM_SEM_DIM, idf);
+        if (cbm_gbuf_store_token_vector(gbuf, tok, qvec, CBM_SEM_DIM, idf) && model)
+            model->write_failed = true;
     }
     cbm_log_info("pass.semantic.token_vectors", "count", itoa_log(tv_count));
 }
@@ -1300,14 +1531,14 @@ static void phase3c_export_token_vectors(cbm_gbuf_t *gbuf, cbm_sem_corpus_t *cor
  * float hyperplanes seeded from XXH3 so signatures are reproducible. */
 static hyperplane_row_t *phase5a_build_hyperplanes(void) {
     hyperplane_row_t *hyperplanes =
-        cbm_alloc(CBM_MEM_CLASS_SEMANTIC, sizeof(hyperplane_row_t) * NUM_HYPERPLANES);
+        cbm_alloc(CBM_MEM_CLASS_SEMANTIC, sizeof(hyperplane_row_t) * CBM_RSQ_DIM);
     if (!hyperplanes) {
         return NULL;
     }
     for (int h = 0; h < NUM_HYPERPLANES; h++) {
         for (int d = 0; d < CBM_RSQ_DIM; d++) {
             uint64_t seed = XXH3_64bits_withSeed(&d, sizeof(d), (uint64_t)h * CBM_RSQ_DIM);
-            hyperplanes[h][d] = ((float)(seed & UINT32_MAX) / (float)UINT32_MAX) - PSE_ROUND_BIAS;
+            hyperplanes[d][h] = ((float)(seed & UINT32_MAX) / (float)UINT32_MAX) - PSE_ROUND_BIAS;
         }
     }
     return hyperplanes;
@@ -1422,6 +1653,7 @@ static void phase4_build_and_store_vectors(cbm_gbuf_t *gbuf, cbm_sem_func_t *fun
         .offsets = offsets,
         .token_counts = token_counts,
         .corpus = corpus,
+        .cache = cbm_gbuf_model(gbuf) && cbm_gbuf_model(gbuf)->ordered ? cbm_gbuf_model(gbuf) : NULL,
         .qvecs = qvecs,
         .func_count = func_count,
     };
@@ -1429,8 +1661,20 @@ static void phase4_build_and_store_vectors(cbm_gbuf_t *gbuf, cbm_sem_func_t *fun
     cbm_parallel_for_opts_t opts = {.max_workers = worker_count, .force_pthreads = false};
     cbm_parallel_for(worker_count, vec_build_worker, &vc, opts);
     for (int f = 0; f < func_count; f++) {
-        cbm_gbuf_store_vector(gbuf, funcs[f].node_id, &qvecs[(ptrdiff_t)f * CBM_SEM_DIM],
-                              CBM_SEM_DIM);
+        cbm_model_doc_t *doc = vc.cache ? vc.cache->ordered[f] : NULL;
+        if (doc && doc->reuse_vector) continue;
+        uint8_t *bytes = &qvecs[(ptrdiff_t)f * CBM_SEM_DIM];
+        if (doc && vc.cache->resident) {
+            if (!doc->published) doc->published = cbm_model_alloc(vc.cache, CBM_SEM_DIM);
+            if (doc->published) {
+                if (doc->have_bytes && !doc->dirty && !memcmp(doc->published,bytes,CBM_SEM_DIM))
+                    continue;
+                memcpy(doc->published,bytes,CBM_SEM_DIM);
+                doc->have_bytes = true;
+            }
+        }
+        if (cbm_gbuf_store_vector(gbuf, funcs[f].node_id, bytes, CBM_SEM_DIM) && vc.cache)
+            vc.cache->write_failed = true;
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, qvecs);
 }
@@ -1438,7 +1682,7 @@ static void phase4_build_and_store_vectors(cbm_gbuf_t *gbuf, cbm_sem_func_t *fun
 /* Phase 5: hyperplane generation → signatures → LSH bucket population.
  * Returns the malloc'd signatures array and band_buckets[] via out-params;
  * caller frees both. */
-static void phase5_lsh_build(cbm_sem_func_t *funcs, int func_count, int worker_count,
+static void phase5_lsh_build(cbm_model_cache_t *cache, cbm_sem_func_t *funcs, int func_count, int worker_count,
                              uint64_t **out_signatures, sem_bucket_t ***out_buckets) {
     hyperplane_row_t *hyperplanes = phase5a_build_hyperplanes();
     uint64_t *signatures =
@@ -1447,6 +1691,7 @@ static void phase5_lsh_build(cbm_sem_func_t *funcs, int func_count, int worker_c
         sig_build_ctx_t sc = {
             .funcs = funcs,
             .signatures = signatures,
+            .cache = cache,
             .hyperplanes = hyperplanes,
             .func_count = func_count,
         };
@@ -1463,7 +1708,7 @@ static void phase5_lsh_build(cbm_sem_func_t *funcs, int func_count, int worker_c
             band_buckets[b] = cbm_calloc(CBM_MEM_CLASS_SEMANTIC,
                                          (size_t)(SEM_BUCKET_COUNT) * (sizeof(sem_bucket_t)));
         }
-        phase5c_build_lsh_buckets(signatures, func_count, band_buckets);
+        phase5c_build_lsh_buckets(signatures, func_count, band_buckets, cache);
     }
     *out_signatures = signatures;
     *out_buckets = band_buckets;
@@ -1603,18 +1848,19 @@ static void sem_corpus_dump(const cbm_sem_corpus_t *corpus, const char *suffix) 
 }
 
 /* Phase 6a: score candidate pairs in parallel and collect deferred edges. */
-static void phase6a_score_candidates(cbm_sem_func_t *funcs, uint64_t *signatures, int *edge_counts,
+static void phase6a_score_candidates(cbm_model_cache_t *model, cbm_sem_func_t *funcs, uint64_t *signatures, int *edge_counts,
                                      sem_bucket_t **band_buckets, cbm_sem_config_t cfg,
                                      float record_floor, deferred_edge_buf_t *worker_bufs,
                                      int func_count, int worker_count) {
     score_ctx_t sc = {
+        .model = model,
         .funcs = funcs,
         .signatures = signatures,
         .edge_counts = edge_counts,
         .cfg = cfg,
         .record_floor = record_floor,
         .func_count = func_count,
-        .band_buckets = (void *)band_buckets,
+        .band_buckets = band_buckets,
         .worker_bufs = worker_bufs,
         .max_workers = worker_count,
     };
@@ -1648,8 +1894,15 @@ static cbm_sem_corpus_t *run_corpus_phase(cbm_gbuf_t *gbuf, char **all_tokens,
                                           int func_count) {
     CBM_PROF_START(t_phase3a);
     cbm_sem_corpus_t *corpus = cbm_sem_corpus_new();
+    cbm_model_cache_t *cache = cbm_gbuf_model(gbuf);
+    if (cache && cache->ordered) cbm_sem_corpus_cache(corpus, cache, cbm_model_term);
     sem_tokens_hash(all_tokens, offsets, token_counts, func_count);
-    cbm_sem_corpus_add_docs_batch(corpus, all_tokens, offsets, token_counts, func_count);
+    if (cache && cache->ordered) {
+        if (!cbm_model_bind_corpus(cache, corpus, token_counts)) {
+            cbm_sem_corpus_free(corpus);
+            return NULL;
+        }
+    } else cbm_sem_corpus_add_docs_batch(corpus, all_tokens, offsets, token_counts, func_count);
     CBM_PROF_END_N("semantic_edges", "3a_corpus_batch", t_phase3a, func_count);
 
     CBM_PROF_START(t_phase3b);
@@ -1700,8 +1953,23 @@ static int run_scoring_phase(cbm_gbuf_t *gbuf, cbm_sem_func_t *funcs, uint64_t *
 
     CBM_PROF_START(t_phase6a);
     sem_state_dump(funcs, func_count);
-    phase6a_score_candidates(funcs, signatures, edge_counts, band_buckets, cfg, record_floor,
+    cbm_model_cache_t *model = cbm_gbuf_model(gbuf);
+    if (model && !model->complete) model = NULL;
+    if (model) {
+        model->same_config = model->loaded && !memcmp(&model->config, &cfg, sizeof(cfg));
+        model->config = cfg;
+    }
+    phase6a_score_candidates(model, funcs, signatures, edge_counts, band_buckets, cfg, record_floor,
                              worker_bufs, func_count, worker_count);
+    if (model) {
+        int reused = 0;
+        for (int i = 0; i < func_count; i++) {
+            cbm_model_doc_t *d = model->ordered[i];
+            reused += !d->candidates_dirty;
+            if (d->pair_count && !d->pairs) model->complete = false;
+        }
+        cbm_log_info("semantic.candidates", "reused", itoa_log(reused));
+    }
     CBM_PROF_END_N("semantic_edges", "6a_score_parallel", t_phase6a, func_count);
 
     CBM_PROF_START(t_phase6b);
@@ -2214,6 +2482,8 @@ typedef struct {
     float *norm;
     int *post_off; /* nterms + 1: the files holding each term */
     int *post_f;
+    int **retained;
+    float *post_weight;
     CBMHashTable *by_path; /* file path (graph-owned) -> file index + 1 */
 } doc_files_t;
 
@@ -2244,6 +2514,8 @@ static void doc_files_free(doc_files_t *df) {
     cbm_free(CBM_MEM_CLASS_SEMANTIC, df->w);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, df->norm);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, df->post_off);
+    free(df->retained);
+    free(df->post_weight);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, df->post_f);
     if (df->by_path) {
         cbm_ht_free(df->by_path);
@@ -2283,11 +2555,52 @@ static bool doc_scratch_add(doc_scratch_t *sc, const int *idx, const float *w, i
 
 /* Sum the scratch terms per token and keep the heaviest SEM_DOC_FILE_TERMS,
  * written at df->idx/w + off in ascending token order; returns how many. */
-static int doc_scratch_reduce(doc_scratch_t *sc, doc_files_t *df, int off) {
+/* Retain the sparse reduction order, not rounded sums. Each generation
+ * supplies current weights in definition order. Equal-index terms must be
+ * added in the exact same order as a clean qsort of doc_term_t. */
+static void doc_group_terms(doc_scratch_t *sc, cbm_model_cache_t *cache, const char *path) {
+    cbm_rank_input_t *r = cache && cache->resident ? cbm_model_input(cache,'V',path) : NULL;
+    int n = sc->n;
+    doc_term_t *tmp = r ? malloc((size_t)n*sizeof(*tmp)) : NULL;
+    if (!tmp) {
+        qsort(sc->t,(size_t)n,sizeof(*sc->t),cmp_term_idx);
+        return;
+    }
+    bool same = r->permutation_len == n;
+    for (int i=0; same && i<n; i++) same = r->permutation[i] == sc->t[i].idx;
+    if (!same) {
+        if (r->permutation_len < n) {
+            cbm_model_drop(r->permutation);
+            r->permutation = cbm_model_alloc(cache,2*(size_t)n*sizeof(int));
+            if (!r->permutation) {
+                r->permutation_len = 0;
+                free(tmp);
+                qsort(sc->t,(size_t)n,sizeof(*sc->t),cmp_term_idx);
+                return;
+            }
+        }
+        r->permutation_len = n;
+        /* Only the key participates in cmp_term_idx. Keep the original
+         * payload width and comparator so libc applies the same tie order. */
+        _Static_assert(sizeof(int) == sizeof(float), "index must fit in weight scratch");
+        for (int i=0; i<n; i++) {
+            tmp[i].idx = r->permutation[i] = sc->t[i].idx;
+            memcpy(&tmp[i].w,&i,sizeof(i));
+        }
+        qsort(tmp,(size_t)n,sizeof(*tmp),cmp_term_idx);
+        for (int i=0; i<n; i++) memcpy(&r->permutation[n+i],&tmp[i].w,sizeof(int));
+    }
+    for (int i=0; i<n; i++) tmp[i] = sc->t[r->permutation[n+i]];
+    memcpy(sc->t,tmp,(size_t)n*sizeof(*tmp));
+    free(tmp);
+}
+
+static int doc_scratch_reduce(doc_scratch_t *sc, doc_files_t *df, int off,
+                              cbm_model_cache_t *cache, const char *path) {
     if (sc->n == 0) {
         return 0;
     }
-    qsort(sc->t, (size_t)sc->n, sizeof(*sc->t), cmp_term_idx);
+    doc_group_terms(sc,cache,path);
     int m = 0;
     for (int k = 0; k < sc->n; k++) {
         if (m > 0 && sc->t[m - SKIP_ONE].idx == sc->t[k].idx) {
@@ -2357,16 +2670,122 @@ static bool doc_files_defs(const cbm_gbuf_t *gbuf, const doc_files_t *df, int **
 }
 
 /* The scratch terms of one definition's name. */
-static bool doc_scratch_name(doc_scratch_t *sc, const cbm_sem_corpus_t *corpus, const char *name) {
-    char *tok[SEM_DOC_NAME_TOKENS];
-    int idx[SEM_DOC_NAME_TOKENS];
-    float w[SEM_DOC_NAME_TOKENS];
-    int nt = cbm_sem_tokenize(name, tok, SEM_DOC_NAME_TOKENS);
-    int nw = nt > 0 ? cbm_sem_tfidf_terms(corpus, tok, NULL, nt, idx, w) : 0;
-    for (int t = 0; t < nt; t++) {
-        cbm_free(CBM_MEM_CLASS_SEMANTIC, tok[t]);
+/* Keep raw words, including duplicates and currently out-of-vocabulary
+ * words. IDs, IDF, and floating point reductions belong to this generation. */
+static int rank_words(cbm_rank_input_t *r, const char *title, const char *body,
+                      char **words, int limit) {
+    if (!r || !r->data) return -1;
+    char *p = r->data, *end = p + r->len;
+    if (body) {
+        size_t a = strlen(title)+1, b = strlen(body)+1;
+        if ((size_t)r->len < a+b || memcmp(p,title,a) || memcmp(p+a,body,b)) return -1;
+        p += a+b;
     }
-    return doc_scratch_add(sc, idx, w, nw);
+    int count = 0;
+    while (p < end && *p && count < limit) {
+        char *stop = memchr(p, 0, (size_t)(end-p));
+        if (!stop) return -1;
+        words[count++] = p;
+        p = stop+1;
+    }
+    return p == end-1 && !*p ? count : -1;
+}
+
+static void rank_store_words(cbm_rank_input_t *r, const char *title, const char *body,
+                             char **words, int count) {
+    if (!r) return;
+    size_t a = body ? strlen(title)+1 : 0, b = body ? strlen(body)+1 : 0;
+    size_t bytes = a+b+1;
+    for (int k = 0; k < count; k++) bytes += strlen(words[k])+1;
+    char *buf = malloc(bytes);
+    if (!buf) return;
+    if (body) {
+        memcpy(buf, title, a);
+        memcpy(buf+a, body, b);
+    }
+    char *p = buf+a+b;
+    for (int k = 0; k < count; k++) {
+        size_t len = strlen(words[k])+1;
+        memcpy(p, words[k], len);
+        p += len;
+    }
+    *p = 0;
+    cbm_model_replace(r, buf, bytes);
+    free(buf);
+}
+
+static int rank_name(cbm_model_cache_t *cache, const char *name, char **tok, bool *borrowed) {
+    cbm_rank_input_t *r = cbm_model_input(cache, 'N', name);
+    int count = rank_words(r, NULL, NULL, tok, SEM_DOC_NAME_TOKENS);
+    *borrowed = count >= 0;
+    if (*borrowed) return count;
+    count = cbm_sem_tokenize(name, tok, SEM_DOC_NAME_TOKENS);
+    rank_store_words(r, NULL, NULL, tok, count);
+    return count;
+}
+
+/* A file's definition names, in original reduction order, followed by
+ * one zero-terminated list of raw words per definition. Verify the names
+ * byte-for-byte before replay. Function inputs use the model's own slots. */
+static bool doc_file_inputs(doc_scratch_t *sc, const cbm_sem_corpus_t *corpus,
+                            const cbm_gbuf_node_t **defs, int n, cbm_rank_input_t *row) {
+    size_t names = sizeof(n);
+    for (int k = 0; k < n; k++) names += strlen(defs[k]->name)+1;
+    bool hit = row && (size_t)row->len >= names && !memcmp(row->data, &n, sizeof(n));
+    size_t off = sizeof(n);
+    for (int k = 0; hit && k < n; k++) {
+        size_t len = strlen(defs[k]->name)+1;
+        hit = !memcmp(row->data+off, defs[k]->name, len);
+        off += len;
+    }
+    size_t cap = names+256, used = names;
+    char *out = !hit && row ? malloc(cap) : NULL;
+    if (out) {
+        memcpy(out, &n, sizeof(n));
+        off = sizeof(n);
+        for (int k = 0; k < n; k++) {
+            size_t len = strlen(defs[k]->name)+1;
+            memcpy(out+off, defs[k]->name, len);
+            off += len;
+        }
+    }
+    bool ok = true;
+    for (int k = 0; ok && k < n; k++) {
+        char *tok[SEM_DOC_NAME_TOKENS];
+        int idx[SEM_DOC_NAME_TOKENS];
+        float w[SEM_DOC_NAME_TOKENS];
+        int nt = 0;
+        if (hit) {
+            while (off < (size_t)row->len && row->data[off]) {
+                char *end = memchr(row->data+off, 0, row->len-off);
+                if (!end || nt == SEM_DOC_NAME_TOKENS) return false;
+                tok[nt++] = row->data+off;
+                off = (size_t)(end-row->data)+1;
+            }
+            if (off++ >= (size_t)row->len) return false;
+        } else {
+            nt = cbm_sem_tokenize(defs[k]->name, tok, SEM_DOC_NAME_TOKENS);
+            for (int j = 0; out && j <= nt; j++) {
+                const char *word = j == nt ? "" : tok[j];
+                size_t len = strlen(word)+1;
+                if (used+len > cap) {
+                    cap = (used+len)*2;
+                    char *larger = realloc(out, cap);
+                    if (!larger) { free(out); out = NULL; break; }
+                    out = larger;
+                }
+                memcpy(out+used, word, len);
+                used += len;
+            }
+        }
+        int nw = nt > 0 ? cbm_sem_tfidf_terms(corpus, tok, NULL, nt, idx, w) : 0;
+        if (!hit)
+            for (int j = 0; j < nt; j++) cbm_free(CBM_MEM_CLASS_SEMANTIC, tok[j]);
+        ok = doc_scratch_add(sc, idx, w, nw);
+    }
+    if (ok && out) cbm_model_replace(row, out, used);
+    free(out);
+    return ok;
 }
 
 /* Each file's term vector, norm, and the term -> files postings. */
@@ -2402,10 +2821,11 @@ static bool doc_files_vectors(const cbm_gbuf_t *gbuf, doc_files_t *df, const cbm
             const cbm_sem_func_t *fn = &funcs[fn_list[k]];
             ok = doc_scratch_add(&sc, fn->tfidf_indices, fn->tfidf_weights, fn->tfidf_len);
         }
-        for (int k = def_off[i]; ok && k < def_off[i + SKIP_ONE]; k++) {
-            ok = doc_scratch_name(&sc, corpus, def_node[k]->name);
-        }
-        int m = ok ? doc_scratch_reduce(&sc, df, df->off[i]) : 0;
+        int defs = def_off[i+1]-def_off[i];
+        if (ok && defs)
+            ok = doc_file_inputs(&sc, corpus, def_node+def_off[i], defs,
+                                 cbm_model_input(cbm_gbuf_model(gbuf), 'F', df->node[i]->file_path));
+        int m = ok ? doc_scratch_reduce(&sc, df, df->off[i], cbm_gbuf_model(gbuf), df->node[i]->file_path) : 0;
         df->off[i + SKIP_ONE] = df->off[i] + m;
         df->norm[i] = terms_norm(df->w + df->off[i], m);
         for (int k = 0; k < m; k++) {
@@ -2423,14 +2843,35 @@ static bool doc_files_vectors(const cbm_gbuf_t *gbuf, doc_files_t *df, const cbm
     for (int t = 0; t < nterms; t++) {
         df->post_off[t + SKIP_ONE] += df->post_off[t];
     }
-    df->post_f =
-        cbm_alloc(CBM_MEM_CLASS_SEMANTIC, ((size_t)df->post_off[nterms] + SKIP_ONE) * sizeof(int));
+    cbm_model_cache_t *model = cbm_gbuf_model(gbuf);
+    if (model && model->resident && model->complete) {
+        df->retained = calloc((size_t)nterms+1,sizeof(int *));
+        if (!df->retained) return false;
+        for (int t=0; t<nterms; t++) {
+            cbm_model_term_t *term = model->by_index[t];
+            int size = df->post_off[t+1]-df->post_off[t];
+            if (term->file_cap < size) {
+                cbm_model_drop(term->file_postings);
+                term->file_cap = size+size/4;
+                term->file_postings = cbm_model_alloc(model,(size_t)term->file_cap*sizeof(int));
+                if (!term->file_postings) return false;
+            }
+            df->retained[t] = term->file_postings;
+        }
+    } else {
+        df->post_f = cbm_alloc(CBM_MEM_CLASS_SEMANTIC,
+                                ((size_t)df->post_off[nterms]+1)*sizeof(int));
+    }
+    df->post_weight = malloc(((size_t)df->post_off[nterms]+1)*sizeof(float));
     int *cursor = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, ((size_t)nterms + SKIP_ONE) * sizeof(int));
-    ok = df->post_f && cursor;
+    ok = (df->post_f || df->retained) && cursor;
     for (int i = 0; ok && i < df->count; i++) {
         for (int k = df->off[i]; k < df->off[i + SKIP_ONE]; k++) {
             int t = df->idx[k];
-            df->post_f[df->post_off[t] + cursor[t]++] = i;
+            int pos = cursor[t]++;
+            int *list = df->retained ? df->retained[t] : df->post_f+df->post_off[t];
+            if (!df->retained || list[pos] != i) list[pos] = i;
+            if (df->post_weight) df->post_weight[df->post_off[t]+pos] = df->w[k];
         }
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, cursor);
@@ -2490,27 +2931,37 @@ static bool doc_dir_is_docs(const char *name, size_t n) {
     return false;
 }
 
-static char *doc_home(const char *doc_path, const CBMHashTable *code_dirs) {
+static char *doc_home(const char *doc_path, const CBMHashTable *code_dirs, cbm_model_cache_t *cache) {
+    /* The docs boundary depends only on the path. Resolve the nearest
+     * occupied ancestor afresh even if this document did not change. */
+    cbm_rank_input_t *row = cbm_model_input(cache, 'P', doc_path);
     const char *slash = doc_path ? strrchr(doc_path, '/') : NULL;
     size_t len = slash ? (size_t)(slash - doc_path) : 0;
     char *dir = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, len + SKIP_ONE);
     if (!dir) {
         return NULL;
     }
-    memcpy(dir, doc_path ? doc_path : "", len);
-    dir[len] = '\0';
-    size_t cut = len + SKIP_ONE; /* the deepest docs folder's start (none) */
-    for (size_t a = 0; a < len;) {
-        const char *end = strchr(dir + a, '/');
-        size_t b = end ? (size_t)(end - dir) : len;
-        if (doc_dir_is_docs(dir + a, b - a)) {
-            cut = a;
-        }
-        a = b + SKIP_ONE;
-    }
-    if (cut <= len) {
-        len = cut > 0 ? cut - SKIP_ONE : 0; /* the docs folder's parent */
+    if (row && row->len > 0 && (size_t)row->len <= len+1 &&
+        !row->data[row->len-1]) {
+        len = (size_t)row->len-1;
+        memcpy(dir, row->data, len+1);
+    } else {
+        memcpy(dir, doc_path ? doc_path : "", len);
         dir[len] = '\0';
+        size_t cut = len + SKIP_ONE; /* the deepest docs folder's start (none) */
+        for (size_t a = 0; a < len;) {
+            const char *end = strchr(dir + a, '/');
+            size_t b = end ? (size_t)(end - dir) : len;
+            if (doc_dir_is_docs(dir + a, b - a)) {
+                cut = a;
+            }
+            a = b + SKIP_ONE;
+        }
+        if (cut <= len) {
+            len = cut > 0 ? cut - SKIP_ONE : 0; /* the docs folder's parent */
+            dir[len] = '\0';
+        }
+        cbm_model_replace(row, dir, len+1);
     }
     while (len > 0 && !cbm_ht_has(code_dirs, dir)) {
         const char *up = strrchr(dir, '/');
@@ -2610,7 +3061,7 @@ static bool doc_place_build(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t **secs
     CBMHashTable *dirs = doc_code_dirs(df);
     bool ok = pl->home && pl->first && pl->folders && firsts && dirs;
     for (int s = 0; ok && s < nsec; s++) {
-        pl->home[s] = doc_home(secs[s]->file_path, dirs);
+        pl->home[s] = doc_home(secs[s]->file_path, dirs, cbm_gbuf_model(gbuf));
         ok = pl->home[s] != NULL;
         const char *path = secs[s]->file_path;
         if (ok && path) {
@@ -2648,6 +3099,7 @@ typedef struct {
     int nsec;
     const int *post_off;
     const int *post_f;
+    const float *post_weight;
     int key_df;
     const float *fnorm;
     const bool *is_test;
@@ -2659,6 +3111,9 @@ typedef struct {
     int file_key_df;
     int nterms; /* the corpus's terms: the dense section vector's length */
     doc_result_t *res;
+    cbm_model_cache_t *cache;
+    cbm_rank_input_t **words, **candidates;
+    _Atomic int hits;
     _Atomic int next;
 } doc_ctx_t;
 
@@ -2690,6 +3145,32 @@ static void doc_name_evidence(const doc_ctx_t *dc, const int *sidx, int ns, doc_
 
 /* The section's best CBM_SEM_DOC_FILE_K whole files, retrieved by the
  * section's key terms over the files' postings, scored by cosine. */
+/* Intersect sparse postings directly. Only touched candidate entries are
+ * marked. Traversing section terms in ascending order preserves each dot
+ * product's reduction order, including terms above the discovery cutoff. */
+static bool doc_posting_dots(const int *idx, int ns, const float *weights,
+                             const int *off, const int *flat, int **lists, const float *values,
+                             doc_cand_t *cands, int count, int *stamp) {
+    if (!values || !count) return false;
+    size_t visits = 0;
+    for (int k=0; k<ns; k++) visits += off[idx[k]+1]-off[idx[k]];
+    if (visits > (size_t)count*32) return false;
+    for (int i=0; i<count; i++) stamp[cands[i].func] = -2-i;
+    for (int k=0; k<ns; k++) {
+        int t = idx[k];
+        const int *list = lists ? lists[t] : flat+off[t];
+        for (int j=off[t]; j<off[t+1]; j++) {
+            int entry = stamp[list[j-off[t]]];
+            if (entry > -2) continue;
+            doc_cand_t *dst = &cands[-2-entry];
+            dst->score += weights[t]*values[j];
+            dst->shared++;
+        }
+    }
+    for (int i=0; i<count; i++) stamp[cands[i].func] = -1;
+    return true;
+}
+
 static void doc_section_files(doc_ctx_t *dc, int s, const int *sidx, int ns, float snorm,
                               const float *secw, const int *secmark, int *fstamp, doc_cand_t *fc) {
     const doc_files_t *df = dc->files;
@@ -2701,17 +3182,19 @@ static void doc_section_files(doc_ctx_t *dc, int s, const int *sidx, int ns, flo
             continue;
         }
         for (int p = df->post_off[t]; p < df->post_off[t + SKIP_ONE]; p++) {
-            int f = df->post_f[p];
+            int f = df->retained ? df->retained[t][p-df->post_off[t]] : df->post_f[p];
             if (fstamp[f] != s) {
                 fstamp[f] = s;
                 fc[nc++] = (doc_cand_t){.func = f};
             }
         }
     }
+    bool inverted = doc_posting_dots(sidx,ns,secw,df->post_off,df->post_f,df->retained,
+                                     df->post_weight,fc,nc,fstamp);
     for (int c = 0; c < nc; c++) {
         int f = fc[c].func;
         int len = df->off[f + SKIP_ONE] - df->off[f];
-        float dot = doc_terms_dot_dense(secw, secmark, s, df->idx + df->off[f], df->w + df->off[f],
+        float dot = inverted ? fc[c].score : doc_terms_dot_dense(secw, secmark, s, df->idx + df->off[f], df->w + df->off[f],
                                         len, &fc[c].shared);
         float denom = snorm * df->norm[f];
         fc[c].score = denom > 0.0F ? dot / denom : 0.0F;
@@ -2761,9 +3244,16 @@ static void doc_section_one(doc_ctx_t *dc, int s, int *stamp, doc_cand_t *cands,
         return;
     }
     char *tokens[SEM_DOC_MAX_TOKENS];
-    int count = doc_section_tokens(dc->secs[s], body, tokens);
+    cbm_rank_input_t *row = dc->words ? dc->words[s] : NULL;
+    const char *title = dc->secs[s]->name ? dc->secs[s]->name : "";
+    int count = rank_words(row, title, body, tokens, SEM_DOC_MAX_TOKENS);
+    bool borrowed = count >= 0;
+    if (!borrowed) {
+        count = doc_section_tokens(dc->secs[s], body, tokens);
+        rank_store_words(row, title, body, tokens, count);
+    }
     int ns = cbm_sem_tfidf_terms(dc->corpus, tokens, NULL, count, sidx, sw);
-    for (int t = 0; t < count; t++) {
+    for (int t = 0; !borrowed && t < count; t++) {
         cbm_free(CBM_MEM_CLASS_SEMANTIC, tokens[t]);
     }
     float snorm = terms_norm(sw, ns);
@@ -2771,8 +3261,54 @@ static void doc_section_one(doc_ctx_t *dc, int s, int *stamp, doc_cand_t *cands,
         secw[sidx[k]] = sw[k];
         secmark[sidx[k]] = s;
     }
+    /* The ordered list of eligible posting revisions completely determines
+     * discovery order, including changes across the document-frequency gate.
+     * Never reuse scores: even a disjoint addition can change every IDF. */
+    cbm_rank_input_t *prior = dc->candidates ? dc->candidates[s] : NULL;
+    uint64_t revisions[SEM_DOC_MAX_TOKENS+1] = {0};
+    int nr = 1;
+    for (int k = 0; prior && k < ns && snorm > 0.0F; k++) {
+        int t = sidx[k];
+        if (dc->post_off[t+1] - dc->post_off[t] <= dc->key_df)
+            revisions[nr++] = dc->cache->by_index[t]->state.revision;
+    }
+    revisions[0] = (uint64_t)nr;
+    int prefix = nr * (int)sizeof(uint64_t);
     int nc = 0;
-    for (int k = 0; k < ns && snorm > 0.0F; k++) {
+    /* Sparse lists use explicit slots. Dense lists use one bit per slot.
+     * Discovery order is immaterial here: the prefix includes every tie and
+     * cmp_doc_cand orders by score then current canonical function ordinal. */
+    bool hit = prior && prior->len > prefix && !memcmp(prior->data, revisions, prefix);
+    if (hit) {
+        const unsigned char *data = (const unsigned char *)prior->data + prefix;
+        int bytes = prior->len-prefix-1;
+        bool dense = *data++ != 0;
+        if (!dense && bytes % sizeof(int)) hit = false;
+        for (int pos = 0; hit && pos < bytes;) {
+            int slot;
+            if (dense) {
+                unsigned int bits = data[pos];
+                for (int bit = 0; bits; bit++, bits >>= 1) {
+                    if (!(bits & 1U)) continue;
+                    if (pos > (INT_MAX-7)/8) { hit = false; break; }
+                    slot = pos*8+bit;
+                    if (slot >= dc->cache->next_slot || !dc->cache->ordinal[slot] ||
+                        nc == dc->func_count) { hit = false; break; }
+                    cands[nc++] = (doc_cand_t){.func=dc->cache->ordinal[slot]-1};
+                }
+                pos++;
+            } else {
+                memcpy(&slot, data+pos, sizeof(slot));
+                pos += (int)sizeof(slot);
+                if (slot < 0 || slot >= dc->cache->next_slot || !dc->cache->ordinal[slot] ||
+                    nc == dc->func_count) { hit = false; break; }
+                cands[nc++] = (doc_cand_t){.func=dc->cache->ordinal[slot]-1};
+            }
+        }
+        if (!hit) nc = 0;
+        else atomic_fetch_add(&dc->hits, 1);
+    }
+    for (int k = 0; !hit && k < ns && snorm > 0.0F; k++) {
         int t = sidx[k];
         if (dc->post_off[t + SKIP_ONE] - dc->post_off[t] > dc->key_df) {
             continue;
@@ -2785,9 +3321,29 @@ static void doc_section_one(doc_ctx_t *dc, int s, int *stamp, doc_cand_t *cands,
             }
         }
     }
+    if (prior && !hit) {
+        size_t bitmap = ((size_t)dc->cache->next_slot+7)/8;
+        bool dense = bitmap < (size_t)nc*sizeof(int);
+        size_t len = (size_t)prefix+1 + (dense ? bitmap : (size_t)nc*sizeof(int));
+        unsigned char *buf = calloc(len, 1);
+        if (buf) {
+            memcpy(buf, revisions, prefix);
+            buf[prefix] = dense;
+            unsigned char *data = buf+prefix+1;
+            for (int j = 0; j < nc; j++) {
+                int slot = dc->cache->ordered[cands[j].func]->features.slot;
+                if (dense) data[slot/8] |= (unsigned char)(1U << (slot%8));
+                else memcpy(data+j*sizeof(int), &slot, sizeof(slot));
+            }
+            cbm_model_replace(prior, buf, len);
+            free(buf);
+        }
+    }
+    bool inverted = doc_posting_dots(sidx,ns,secw,dc->post_off,dc->post_f,NULL,
+                                     dc->post_weight,cands,nc,stamp);
     for (int c = 0; c < nc; c++) {
         const cbm_sem_func_t *fn = &dc->funcs[cands[c].func];
-        float dot = doc_terms_dot_dense(secw, secmark, s, fn->tfidf_indices, fn->tfidf_weights,
+        float dot = inverted ? cands[c].score : doc_terms_dot_dense(secw, secmark, s, fn->tfidf_indices, fn->tfidf_weights,
                                         fn->tfidf_len, &cands[c].shared);
         float denom = snorm * dc->fnorm[cands[c].func];
         cands[c].score = denom > 0.0F ? dot / denom : 0.0F;
@@ -3046,6 +3602,10 @@ static cbm_doc_candidate_t *doc_candidate_rows(const cbm_gbuf_t *gbuf, const doc
     return rw.rows;
 }
 
+static int compare_section_qn(const void *key, const void *entry) {
+    return strcmp((const char *)key, *(char *const *)entry);
+}
+
 static void phase6c_doc_sections(cbm_pipeline_ctx_t *ctx, const cbm_sem_func_t *funcs,
                                  int func_count, const cbm_sem_corpus_t *corpus, int worker_count) {
     const cbm_gbuf_t *gbuf = ctx->gbuf;
@@ -3065,6 +3625,21 @@ static void phase6c_doc_sections(cbm_pipeline_ctx_t *ctx, const cbm_sem_func_t *
     }
     int nterms = cbm_sem_corpus_token_count(corpus);
     const cbm_gbuf_node_t **secs = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)nsec * sizeof(*secs));
+    cbm_model_cache_t *cache = cbm_gbuf_model(gbuf);
+    if (cache && !cache->complete) cache = NULL;
+    if (secs && cache && cache->partial_docs) {
+        int selected = 0;
+        for (int s = 0; cache->section_count && s < nsec; s++) {
+            if (bsearch(found[s]->qualified_name, cache->sections, (size_t)cache->section_count,
+                        sizeof(char *), compare_section_qn)) secs[selected++] = found[s];
+        }
+        nsec = selected;
+        cbm_log_info("semantic.rank_patch", "sections", itoa_log(nsec));
+        if (!nsec) {
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, secs);
+            return;
+        }
+    } else if (secs) memcpy(secs, found, (size_t)nsec * sizeof(*secs));
     int *post_off = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, ((size_t)nterms + SKIP_ONE) * sizeof(int));
     float *fnorm = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)func_count * sizeof(float));
     bool *is_test = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)func_count * sizeof(bool));
@@ -3079,11 +3654,12 @@ static void phase6c_doc_sections(cbm_pipeline_ctx_t *ctx, const cbm_sem_func_t *
     doc_files_t files = {0};
     doc_place_t place = {0};
     int *post_f = NULL;
+    float *post_weight = NULL;
     int *cursor = NULL;
     FILE *out = NULL;
     if (secs && post_off && fnorm && is_test && name_off && name_idx && res && fn_paths && ffile) {
         for (int f = 0; f < func_count; f++) {
-            for (int k = 0; k < funcs[f].tfidf_len; k++) {
+            for (int k = 0; !cache && k < funcs[f].tfidf_len; k++) {
                 post_off[funcs[f].tfidf_indices[k] + SKIP_ONE]++;
             }
             fnorm[f] = terms_norm(funcs[f].tfidf_weights, funcs[f].tfidf_len);
@@ -3091,7 +3667,8 @@ static void phase6c_doc_sections(cbm_pipeline_ctx_t *ctx, const cbm_sem_func_t *
             is_test[f] = doc_is_test_function(fn);
             fn_paths[f] = fn && fn->file_path ? fn->file_path : "";
             char *tok[SEM_DOC_NAME_TOKENS];
-            int nt = fn && fn->name ? cbm_sem_tokenize(fn->name, tok, SEM_DOC_NAME_TOKENS) : 0;
+            bool borrowed = false;
+            int nt = fn && fn->name ? rank_name(cache, fn->name, tok, &borrowed) : 0;
             int base = name_off[f];
             int m = 0;
             for (int t = 0; t < nt; t++) {
@@ -3103,11 +3680,13 @@ static void phase6c_doc_sections(cbm_pipeline_ctx_t *ctx, const cbm_sem_func_t *
                 if (idx >= 0 && !dup) {
                     name_idx[base + m++] = idx;
                 }
-                cbm_free(CBM_MEM_CLASS_SEMANTIC, tok[t]);
+                if (!borrowed) cbm_free(CBM_MEM_CLASS_SEMANTIC, tok[t]);
             }
             name_off[f + SKIP_ONE] = base + m;
         }
         for (int t = 0; t < nterms; t++) {
+            if (cache && cache->by_index[t]->state.df < func_count)
+                post_off[t+1] = cache->by_index[t]->state.df;
             post_off[t + SKIP_ONE] += post_off[t];
         }
         post_f =
@@ -3115,13 +3694,21 @@ static void phase6c_doc_sections(cbm_pipeline_ctx_t *ctx, const cbm_sem_func_t *
         cursor = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, ((size_t)nterms + SKIP_ONE) * sizeof(int));
     }
     if (post_f && cursor) {
+        /* Posting order is by qualified name. Slots survive row renumbering. */
+        for (int t = 0; cache && t < nterms; t++) {
+            int *slots = cache->by_index[t]->postings;
+            for (int j = post_off[t]; j < post_off[t+1]; j++)
+                post_f[j] = cache->ordinal[slots[j-post_off[t]]] - 1;
+        }
+        post_weight = malloc(((size_t)post_off[nterms]+1)*sizeof(float));
         for (int f = 0; f < func_count; f++) {
             for (int k = 0; k < funcs[f].tfidf_len; k++) {
                 int t = funcs[f].tfidf_indices[k];
-                post_f[post_off[t] + cursor[t]++] = f;
+                int pos = post_off[t]+cursor[t]++;
+                if (!cache) post_f[pos] = f;
+                if (post_weight) post_weight[pos] = funcs[f].tfidf_weights[k];
             }
         }
-        memcpy(secs, found, (size_t)nsec * sizeof(*secs));
         qsort(secs, (size_t)nsec, sizeof(*secs), cmp_section_node);
     }
     bool placed =
@@ -3144,6 +3731,7 @@ static void phase6c_doc_sections(cbm_pipeline_ctx_t *ctx, const cbm_sem_func_t *
                         .nsec = nsec,
                         .post_off = post_off,
                         .post_f = post_f,
+                        .post_weight = post_weight,
                         .key_df = key_df,
                         .fnorm = fnorm,
                         .is_test = is_test,
@@ -3155,9 +3743,21 @@ static void phase6c_doc_sections(cbm_pipeline_ctx_t *ctx, const cbm_sem_func_t *
                         .file_key_df = file_key_df,
                         .nterms = nterms,
                         .res = res};
+        dc.cache = cache;
+        if (cache) dc.words = calloc((size_t)nsec * 2, sizeof(*dc.words));
+        if (dc.words) {
+            dc.candidates = dc.words+nsec;
+            for (int s = 0; s < nsec; s++) {
+                dc.words[s] = cbm_model_input(cache, 'S', secs[s]->qualified_name);
+                dc.candidates[s] = cbm_model_input(cache, 'C', secs[s]->qualified_name);
+            }
+        }
+        atomic_init(&dc.hits, 0);
         atomic_init(&dc.next, 0);
         cbm_parallel_for_opts_t opts = {.max_workers = worker_count, .force_pthreads = false};
         cbm_parallel_for(worker_count, doc_section_worker, &dc, opts);
+        cbm_log_info("semantic.ranking", "reused", itoa_log(atomic_load(&dc.hits)));
+        free(dc.words);
         int row_count = 0;
         cbm_doc_candidate_t *rows = doc_candidate_rows(gbuf, &dc, &place, &row_count);
         cbm_pipeline_set_doc_candidates(ctx->pipeline, rows, row_count);
@@ -3192,6 +3792,7 @@ static void phase6c_doc_sections(cbm_pipeline_ctx_t *ctx, const cbm_sem_func_t *
         (void)fclose(out);
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, cursor);
+    free(post_weight);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, post_f);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, secs);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, post_off);
@@ -3227,6 +3828,17 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
     int func_count = phase1_scan_functions(gbuf, &funcs, &node_ptrs);
     CBM_PROF_END_N("semantic_edges", "1a_scan_seq", t_phase1a, func_count);
 
+    int batch = sem_batch_size(func_count);
+    cbm_model_cache_t *cache = NULL;
+    if (batch == func_count && func_count >= PSE_MIN_FUNCS_FOR_PAIR && !doc_only) {
+        cache = cbm_gbuf_model(gbuf);
+        if (!cache || cache->ordered) cache = cbm_model_new(gbuf);
+        if (!cache || !cbm_model_order(cache, node_ptrs, func_count)) {
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, funcs);
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, node_ptrs);
+            return CBM_NOT_FOUND;
+        }
+    }
     /* Phase 1b: Decode minhash + profile + build api/type/deco vectors (PARALLEL). */
     cbm_sem_ensure_ready();
     CBM_PROF_START(t_phase1b);
@@ -3258,7 +3870,6 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
         }
     }
     cbm_sem_corpus_t *corpus = NULL;
-    int batch = sem_batch_size(func_count);
     if (batch < func_count) {
         corpus = run_token_phases_batched(gbuf, funcs, node_ptrs, token_counts, func_count, batch,
                                           worker_count, token_pools);
@@ -3272,7 +3883,19 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
         sem_mem_mark("2_tokenize");
 
         /* Phase 3: Build corpus (batch add), finalize, export enriched token vectors. */
+        if (cache && !cbm_model_capture(cache, all_tokens, tok_offsets, token_counts)) {
+            free_funcs_and_tokens(funcs, func_count, all_tokens, tok_offsets, token_counts,
+                                  token_pools, worker_count);
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, token_counts);
+            return CBM_NOT_FOUND;
+        }
         corpus = run_corpus_phase(gbuf, all_tokens, tok_offsets, token_counts, func_count);
+        if (!corpus) {
+            free_funcs_and_tokens(funcs, func_count, all_tokens, tok_offsets, token_counts,
+                                  token_pools, worker_count);
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, token_counts);
+            return CBM_NOT_FOUND;
+        }
         sem_mem_mark("3_corpus");
 
         /* Phase 4: Build per-function TF-IDF + RI vectors (PARALLEL) and store them. */
@@ -3283,6 +3906,7 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
         sem_mem_mark("4_vectors");
     }
 
+    if (cache) cache->complete = cbm_model_postings(cache, corpus, funcs);
     cbm_log_info("pass.semantic.vectors_stored", "count", itoa_log(func_count));
 
     uint64_t *signatures = NULL;
@@ -3291,7 +3915,7 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
     if (!doc_only) {
         /* Phase 5: LSH hyperplanes → signatures → buckets. */
         CBM_PROF_START(t_phase5);
-        phase5_lsh_build(funcs, func_count, worker_count, &signatures, &band_buckets);
+        phase5_lsh_build(cache, funcs, func_count, worker_count, &signatures, &band_buckets);
         CBM_PROF_END_N("semantic_edges", "5_lsh_build", t_phase5, func_count);
 
         cbm_log_info("pass.semantic.lsh_built", "functions", itoa_log(func_count), "bands",

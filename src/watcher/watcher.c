@@ -87,6 +87,7 @@ typedef struct {
     int missing_root_count;       /* consecutive polls where root was missing (ENOENT/ENOTDIR) */
     uint64_t first_missing_ms;    /* cbm_now_ms() of the streak's first miss (0 = no streak) */
     int file_count;               /* approximate, for interval calc */
+    int64_t cooldown_until;
     int interval_ms;              /* adaptive poll interval */
     _Atomic int64_t next_poll_ns; /* next poll time (monotonic ns) */
     /* Dirty-state signature (#937): a persistently dirty worktree must
@@ -94,6 +95,7 @@ typedef struct {
      * are committed only after a SUCCESSFUL reindex (busy-skips and failed
      * runs retry); check_changes stages its observations in the pending_*
      * fields. 0 = clean tree. */
+    uint64_t last_rules_sig, pending_rules_sig;
     uint64_t last_dirty_sig;    /* committed dirty-state signature */
     uint64_t pending_dirty_sig; /* observed at check time */
     /* Non-git tree signature (#1948), same commit discipline as the dirty
@@ -528,7 +530,9 @@ static watcher_git_status_t watcher_git_run(cbm_watcher_t *w, project_state_t *s
              * continue polling so the contained tree is never abandoned. */
             cancelled = cbm_subprocess_request_cancel(process) || cancelled;
         }
-        cbm_usleep(WATCHER_GIT_POLL_US);
+        /* Most local Git commands finish in a few milliseconds. Keep the
+         * existing sleep for longer commands and all idle polling intervals. */
+        cbm_usleep(now - started_at < 10 ? 2000U : WATCHER_GIT_POLL_US);
     }
 
     cbm_mutex_lock(&w->projects_lock);
@@ -816,9 +820,10 @@ static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_
     char entry[CBM_SZ_4K];
     size_t elen = 0;
     bool overflow = false;
-    /* Rename/copy entries are followed by a second NUL token (the origin
-     * path) that carries no XY prefix — fold it as text, don't stat it. */
-    bool origin_token = false;
+    cbm_poll_rules_t *rules = cbm_poll_rules_new(state->root_path);
+    state->pending_rules_sig = cbm_poll_external_signature(rules);
+    char pair = 0;
+    bool malformed = false;
     int c;
     for (;;) {
         c = fgetc(fp);
@@ -833,17 +838,27 @@ static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_
         }
         size_t stored = elen < sizeof(entry) ? elen : sizeof(entry) - 1;
         entry[stored] = '\0';
-        if (stored > 0) {
-            any = true;
-            h = sig_fold(h, entry, stored);
-            h = sig_fold(h, "", 1); /* token separator */
-            if (origin_token) {
-                origin_token = false;
-            } else if (!overflow && stored > 3 && entry[2] == ' ') {
-                if (entry[0] == 'R' || entry[0] == 'C') {
-                    origin_token = true;
-                }
-                h = sig_fold_path_stat(h, state->root_path, state->repo_cdup, entry + 3);
+        /* Porcelain -z lists destination first, then an unprefixed source.
+         * Consume both even if the destination was ignored. A copy leaves
+         * its source alone. A rename out of scope is a deletion. */
+        if (overflow || (c == EOF && (elen || pair)) ||
+            (c != EOF && (!stored || (!pair && (stored <= 3 || entry[2] != ' '))))) {
+            malformed = true;
+            break;
+        }
+        if (stored) {
+            char origin = pair;
+            pair = 0;
+            if (!origin) {
+                if (entry[0] == 'R' || entry[1] == 'R') pair = 'R';
+                else if (entry[0] == 'C' || entry[1] == 'C') pair = 'C';
+            }
+            const char *name = origin ? entry : entry + 3;
+            if (origin != 'C' && !cbm_poll_ignored(rules, name)) {
+                any = true;
+                h = sig_fold(h, entry, stored);
+                h = sig_fold(h, "", 1);
+                if (!origin) h = sig_fold_path_stat(h, state->root_path, state->repo_cdup, name);
             }
         }
         elen = 0;
@@ -852,7 +867,9 @@ static watcher_git_status_t git_dirty_signature(cbm_watcher_t *w, project_state_
             break;
         }
     }
-    bool parsed = !ferror(fp) && fclose(fp) == 0;
+    cbm_poll_rules_free(rules);
+    bool parsed = !malformed && !ferror(fp);
+    if (fclose(fp)) parsed = false;
     watcher_git_output_cleanup(&output);
     if (!parsed) {
         return WATCHER_GIT_SUPERVISION_FAILED;
@@ -1541,6 +1558,9 @@ static bool init_baseline(cbm_watcher_t *w, project_state_t *s) {
             s->baseline_done = false;
             return false;
         }
+        cbm_poll_rules_t *rules = cbm_poll_rules_new(s->root_path);
+        s->last_rules_sig = cbm_poll_external_signature(rules);
+        cbm_poll_rules_free(rules);
         /* last_dirty_sig stays 0 ("clean known"): a tree that is ALREADY
          * dirty at baseline reindexes once on the first poll — the watcher
          * cannot know whether that state made it into the DB (e.g. server
@@ -1639,7 +1659,7 @@ static bool check_changes(cbm_watcher_t *w, project_state_t *s, bool *changed_ou
     if (signature_status != WATCHER_GIT_OK) {
         return false;
     }
-    if (sig != s->last_dirty_sig) {
+    if (sig != s->last_dirty_sig || s->pending_rules_sig != s->last_rules_sig) {
         changed = true;
     }
     s->pending_dirty_sig = sig;
@@ -1653,6 +1673,8 @@ typedef struct {
     cbm_watcher_t *w;
     int64_t now;
     int reindexed;
+    const char *hint;
+    int64_t retry_at;
 } poll_ctx_t;
 
 static void prune_missing_project(cbm_watcher_t *w, project_state_t *s) {
@@ -1733,6 +1755,7 @@ static void commit_baselines(cbm_watcher_t *w, project_state_t *s) {
     if (s->pending_head[0] != '\0') {
         snprintf(s->last_head, sizeof(s->last_head), "%s", s->pending_head);
     }
+    s->last_rules_sig = s->pending_rules_sig;
     s->last_dirty_sig = s->pending_dirty_sig;
     /* Refresh file count for interval */
     int file_count = 0;
@@ -1809,7 +1832,14 @@ static void poll_project(const char *key, void *val, void *ud) {
     }
 
     /* Respect adaptive interval */
-    if (ctx->now < atomic_load_explicit(&s->next_poll_ns, memory_order_acquire)) {
+    bool notified = ctx->hint && !strcmp(ctx->hint, s->root_path) && !s->index_failures;
+    if (notified && ctx->now < s->cooldown_until) {
+        /* Preserve the event across the CPU cooldown. The next ordinary
+         * Git poll could be a minute away. */
+        ctx->retry_at = s->cooldown_until;
+        return;
+    }
+    if (!notified && ctx->now < atomic_load_explicit(&s->next_poll_ns, memory_order_acquire)) {
         return;
     }
 
@@ -1890,6 +1920,8 @@ static void poll_project(const char *key, void *val, void *ud) {
             anchor_ns = now_ns();
             delay_ms =
                 cbm_watcher_success_delay_ms(s->interval_ms, (anchor_ns - index_start) / US_PER_MS);
+            s->cooldown_until = anchor_ns + (int64_t)cbm_watcher_success_delay_ms(
+                0, (anchor_ns-index_start)/US_PER_MS) * US_PER_MS;
             if (delay_ms > s->interval_ms) {
                 cbm_log_info("watcher.cooldown", "project", s->project_name, "delay_ms",
                              itoa_buf(delay_ms));
@@ -1946,7 +1978,7 @@ static void snapshot_project(const char *key, void *val, void *ud) {
     }
 }
 
-int cbm_watcher_poll_once(cbm_watcher_t *w) {
+static int poll_with_hint(cbm_watcher_t *w, const char *hint, int64_t *retry_at) {
     if (!w) {
         return 0;
     }
@@ -1986,6 +2018,7 @@ int cbm_watcher_poll_once(cbm_watcher_t *w) {
     poll_ctx_t ctx = {
         .w = w,
         .now = now_ns(),
+        .hint = hint,
         .reindexed = 0,
     };
     for (int i = 0; i < sc.count; i++) {
@@ -1999,6 +2032,7 @@ int cbm_watcher_poll_once(cbm_watcher_t *w) {
         cbm_mutex_unlock(&w->projects_lock);
     }
     free(snap);
+    if (retry_at) *retry_at = ctx.retry_at;
     return ctx.reindexed;
 }
 
@@ -2012,6 +2046,8 @@ static void cancel_active_git_entry(const char *key, void *value, void *user_dat
         (void)cbm_subprocess_request_cancel(state->active_git);
     }
 }
+
+int cbm_watcher_poll_once(cbm_watcher_t *w) { return poll_with_hint(w, NULL, NULL); }
 
 void cbm_watcher_stop(cbm_watcher_t *w) {
     if (w) {
@@ -2039,8 +2075,11 @@ int cbm_watcher_run(cbm_watcher_t *w, int base_interval_ms) {
     atomic_store_explicit(&w->running, true, memory_order_release);
     cbm_log_info("watcher.start", "interval_ms", base_interval_ms > 999 ? "multi-sec" : "fast");
 
+    char hint[4096] = {0};
     while (!atomic_load(&w->stopped)) {
-        cbm_watcher_poll_once(w);
+        int64_t retry_at = 0;
+        poll_with_hint(w, hint[0] ? hint : NULL, &retry_at);
+        if (!retry_at) hint[0] = 0;
 
         /* Sleep in small increments to allow responsive shutdown */
         int slept = 0;
@@ -2049,7 +2088,16 @@ int cbm_watcher_run(cbm_watcher_t *w, int base_interval_ms) {
             if (chunk > SLEEP_CHUNK_MS) {
                 chunk = SLEEP_CHUNK_MS;
             }
+#ifdef __linux__
+            if (retry_at) {
+                int64_t remaining = retry_at - now_ns();
+                if (remaining <= 0) break;
+                if (remaining / US_PER_MS < chunk) chunk = (int)(remaining / US_PER_MS) + 1;
+                cbm_usleep((unsigned)chunk * CBM_MSEC_PER_SEC);
+            } else if (cbm_discover_wait_notification(hint, chunk)) break;
+#else
             cbm_usleep((unsigned)chunk * CBM_MSEC_PER_SEC);
+#endif
             slept += chunk;
         }
     }

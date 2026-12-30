@@ -483,6 +483,9 @@ void cbm_pxc_test_import_probe_fail_after(int successful_allocations);
  * stays internal. All three are distinct from CBM_NOT_FOUND, the normal
  * "no incremental route; continue with a full index" sentinel. */
 #define CBM_PIPELINE_FORCE_FULL_REINDEX (-3)
+/* The live store could not be opened for repair. Only this result requires
+ * retrying the incremental planner on a private copy. */
+#define CBM_PIPELINE_NEEDS_STAGE (-7)
 
 /* cbm_route_canon_path: cbm.h (route_path.c). */
 
@@ -662,6 +665,8 @@ typedef struct {
     /* The rel_path of every file of the run's whole discovery (keys borrowed
      * from its file list), also when a pass is handed only some of them: the
      * files a C-family #include may resolve to (#2993). NULL: none resolves. */
+    const cbm_file_hash_t *parse_manifest;
+    int parse_manifest_count;
     const CBMHashTable *indexed_files;
     /* An incremental run: the unchanged files whose earlier run declared
      * image builds (docker build ...), read again by the shell pass, as
@@ -697,6 +702,7 @@ typedef struct {
     /* Build-tool path aliases (tsconfig/jsconfig today; webpack/vite-style
      * configs are an easy follow-on). NULL when no usable configs were found.
      * Owned by pipeline.c / pipeline_incremental.c. */
+    bool isolated_addition; /* no package resolution on the leaf probe/repair */
     const cbm_path_alias_collection_t *path_aliases;
 
     /* Directory subtrees excluded during discovery. Borrowed from pipeline.c. */
@@ -1919,6 +1925,15 @@ int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_
 int cbm_pipeline_pass_decorator_tags(cbm_gbuf_t *gbuf, const char *project);
 
 /* Pre-dump pass: config ↔ code linking. */
+void cbm_pipeline_build_links(cbm_pipeline_ctx_t *ctx);
+void cbm_workspace_absent(const char *root, const char *const *names, size_t n,
+                          const cbm_file_hash_t *rows, int total, CBMHashTable *absent);
+void cbm_header_terms_build(const char *root, const cbm_file_info_t *files, int count,
+                            const cbm_file_hash_t *rows, int total);
+bool cbm_header_terms_absent(const char *root, const cbm_file_hash_t *rows, int count,
+                             const char *const *names, size_t n);
+void cbm_delta_relink_folders(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int count, bool additions);
+int cbm_delta_prune_release_folders(cbm_store_t *store, const char *project);
 int cbm_pipeline_pass_configlink(cbm_pipeline_ctx_t *ctx);
 
 /* Go Kubernetes operators (pass_operator.c): controller-runtime controllers
@@ -2143,6 +2158,7 @@ int cbm_pipeline_pass_doclinks(cbm_pipeline_ctx_t *ctx);
 
 /* Pre-dump pass: SIMILAR_TO edges via MinHash fingerprinting. */
 int cbm_pipeline_pass_similarity(cbm_pipeline_ctx_t *ctx);
+int cbm_pipeline_repair_similarity(cbm_pipeline_ctx_t *ctx, cbm_store_t *store);
 
 /* Pre-dump pass: SEMANTICALLY_RELATED edges via algorithmic embeddings.
  * Opt-in: only runs when CBM_SEMANTIC_ENABLED=1. */
@@ -2228,19 +2244,34 @@ extern _Atomic uint64_t g_sh_make_pairs;
 
 /* ── Incremental pipeline (pipeline_incremental.c) ───────────────── */
 
+/* Retain a bounded batch of prior hashes for body-only edits. Positions
+ * refer to the same sorted manifest and require a generation match. */
+enum { CBM_PATCH_BATCH = 8 };
+typedef struct {
+    char generation[64];
+    char path[4096];
+    int edits;
+    int positions[CBM_PATCH_BATCH];
+    char previous[CBM_PATCH_BATCH][65];
+} cbm_manifest_hint_t;
+
 /* Run incremental re-index on an existing disk DB.
  * Classifies files by mtime+size, deletes changed nodes, re-parses changed
  * files, merges into disk DB. Returns 0 on success. */
+int cbm_pipeline_try_leaf(cbm_pipeline_t *p, const char *db_path, cbm_file_info_t *files,
+                              int count, const cbm_file_hash_t *manifest, int total, bool workspace_only,
+                              const cbm_manifest_hint_t *hint);
+int cbm_pipeline_commit_patch(cbm_pipeline_t *p, cbm_store_t *store, const char *path);
 int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_file_info_t *files,
                                  int file_count, const cbm_file_hash_t *baseline_manifest,
-                                 int baseline_count, bool force_full_on_mismatch);
+                                 int baseline_count, bool force_full_on_mismatch, bool live);
 
 /* The exact no-op test cbm_pipeline_run_incremental routes by, read-only on
  * an already opened generation: true when that generation is current for the
  * pipeline's mode and records exactly the baseline manifest. */
 bool cbm_pipeline_incremental_generation_exact(cbm_pipeline_t *p, cbm_store_t *store,
                                                const cbm_file_hash_t *baseline_manifest,
-                                               int baseline_count);
+                                               int baseline_count, cbm_manifest_hint_t *hint);
 
 /* Exact semantic inputs for no-op/forced-full routing. The manifest contains
  * every discovered source plus repository controls actually consumed by
@@ -2897,7 +2928,7 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      An index built before lists those calls for its unchanged files, so it
  *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 91 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 97 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2908,6 +2939,8 @@ typedef struct {
     int manifest_count;
     const cbm_coverage_row_t *coverage;
     int coverage_count;
+    const cbm_coverage_row_t *previous_coverage; /* sorted rows in this staging clone */
+    int previous_coverage_count;
     cbm_coverage_meta_t coverage_meta;
     /* Per-file LSP surfaces for the generation being published (may be NULL:
      * cross-LSP disabled, or a caller that has none). Written into the
@@ -2944,6 +2977,8 @@ int cbm_pipeline_storage_admit(cbm_pipeline_t *p, cbm_pipeline_storage_checkpoin
 /* Serialize and fully populate a sibling staging database, then atomically
  * replace final_db_path. The old generation is untouched on every failure or
  * cancellation observed before the rename commit point. */
+bool cbm_pipeline_write_metadata(cbm_store_t *store, const cbm_pipeline_generation_t *generation,
+                                 bool fts_wholesale);
 int cbm_pipeline_publish_generation(const cbm_pipeline_generation_t *generation);
 /* Final leg shared by the dump-built and delta-patched publication paths:
  * sidecar removal, previous-generation quarantine, atomic rename. The stage
@@ -2983,6 +3018,8 @@ typedef struct {
     char *props;
 } cbm_delta_saved_edge_t;
 
+void cbm_pipeline_prior_headers(const cbm_pipeline_t *p, cbm_discover_opts_t *opts);
+bool cbm_pipeline_take_delta_backup(cbm_pipeline_t *p, const char *path, char **stage);
 int cbm_delta_stage_clone(const char *final_db_path, char **out_stage_path);
 int cbm_delta_snapshot_inbound(cbm_store_t *store, const char *project, const char *const *paths,
                                int path_count, cbm_delta_saved_edge_t **out, int *out_count);
@@ -3086,7 +3123,7 @@ int cbm_delta_importers(cbm_store_t *store, const char *project, const char *rel
  * which context the Dockerfile's sources resolve in), 0 when none, -1 on
  * failure. */
 int cbm_delta_image_holds_any(cbm_store_t *store, const char *project, const char *const *paths,
-                              int path_count);
+                              int path_count, const cbm_file_info_t *inventory, int file_count);
 
 /* The files whose File node the shell pass marked as running a container
  * build ({"declares_build":true}), into arena `a`; returns how many, or -1
@@ -3110,8 +3147,24 @@ int cbm_delta_drop_edges_from_label(cbm_store_t *store, const char *project, con
 #define SH_PROCESS_EDGES ((const char *const[]){"SPAWNS", NULL})
 /* An Image a release DEPLOYS (pass_k8s.c release images) may have no other edge. */
 #define DK_IMAGE_EDGES ((const char *const[]){"DEPENDS_ON", "USAGE", "DEPLOYS", NULL})
+typedef enum {
+    CBM_DELTA_RUNTIME,
+    CBM_DELTA_SCHEMAS,
+    CBM_DELTA_STRUCTURE,
+    CBM_DELTA_ROOT_FILE
+} cbm_delta_scope_t;
+
 /* Pre-seed proxy nodes with their REAL database ids and move the gbuf id
  * watermark above MAX(id); returns that max id, or -1 on failure. */
+int64_t cbm_delta_preseed_scoped(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf,
+                                  cbm_delta_scope_t scope, bool additions);
+int cbm_delta_track_scores(cbm_store_t *store);
+int cbm_delta_model_snapshot(cbm_store_t *store, const char *project, const char **paths, int count);
+enum { CBM_REUSE_MODEL = 1, CBM_REUSE_CALL_COMPONENT = 2 };
+int cbm_delta_model_reuse(cbm_store_t *store, const char *project);
+int cbm_delta_refresh_model(cbm_store_t *store, cbm_pipeline_ctx_t *ctx, bool same);
+int cbm_delta_complexity_update(cbm_store_t *store, const char *project);
+int cbm_delta_score_update(cbm_store_t *store, const char *project);
 int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf);
 /* Read the stored INHERITS, IMPLEMENTS and DEFINES_METHOD edges out of the
  * stand-in nodes `node_ids` into gbuf as stand-in edges

@@ -1055,6 +1055,31 @@ visible on continuation pages and when an output budget prevents rows from fitti
 
 `get_code_snippet` uses qualified names: `<project>.<path_parts>.<name>`. Use `search_graph` to discover them first.
 
+### Bazel targets and RBUF schemas
+
+Use `query_graph` for exact label lookup and reverse dependency traversal.
+For example, these queries return declared dependencies and fields affected
+by a schema change.
+
+```cypher
+MATCH (a:BazelTarget)-[:BAZEL_DEPENDS_ON]->(b:BazelTarget)
+WHERE a.name = '//app:messages' RETURN b.name
+```
+
+```cypher
+MATCH (s:RbufSchema)-[:RBUF_MEMBER]->(f:RbufField)-[:RBUF_TYPE]->(t:RbufSchema)
+WHERE t.name = 'Identifier' RETURN s.qualified_name, f.name
+```
+
+`BAZEL_SOURCE`, `BAZEL_HEADER`, `BAZEL_DATA`, `BAZEL_ALIAS` and `BAZEL_OUTPUT`
+distinguish build roles. `RBUF_INCLUDE` connects files. These relationships
+are separate from runtime calls. Use `search_graph` to find a definition's
+qualified name and `get_code_snippet` to inspect its declaration. Build
+targets represent statically named calls in BUILD files. The callee records
+load aliases. Dynamic expansion is unavailable, and unresolved literal
+references may have no graph edge. See [downloaded release headers](docs/cbmignore.md#downloaded-bazel-release-headers)
+to include installed headers independently of repository exclusions.
+
 ### Supported Cypher (openCypher read subset)
 
 `query_graph` is a read-only openCypher subset:

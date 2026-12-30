@@ -682,10 +682,7 @@ TEST(doc_mentions_jvm_java_families_and_reasons) {
 
 /* An oversized reference is unparseable in both languages: the resolver
  * never resolves the prefix that was kept. */
-/* deploy/ outside a source root keeps its configuration files only, so the
- * Java declared there is on disk but not in the graph and a reference to it
- * reads not_indexed, as when the whole directory was skipped. env is skipped
- * only as a Python virtual environment now: its package binds. */
+/* Both deploy and ordinary env directories can contain Java source. */
 TEST(doc_mentions_jvm_deploy_package_not_indexed) {
     jt_repo_t r;
     ASSERT(jt_begin(&r, "jdeploy"));
@@ -697,15 +694,14 @@ TEST(doc_mentions_jvm_deploy_package_not_indexed) {
     jt_write(&r, "src/a/env/Settings.java", "package a.env;\npublic class Settings {}\n");
     ASSERT_EQ(dm_index(r.repo, r.db, NULL), 0);
     const char *w = "src/main/java/a/Widget.java";
-    /* the guard first: a deploy package reads not_indexed (on main the whole
-     * directory was skipped, so main gave the same answer for another reason) */
-    ASSERT_STR_EQ(jt_reason(r.db, w, "Job"), "not_indexed");
+    ASSERT_STR_EQ(jt_reason(r.db, w, "Job"), "");
+    ASSERT_EQ(jt_edge(r.db, "a.Widget", "a.deploy.Job"), 1);
     int yaml = dm_count(r.db, "SELECT COUNT(*) FROM nodes WHERE label = 'File' AND "
                               "file_path = 'src/a/deploy/job.yaml'");
     int job =
         dm_count(r.db, "SELECT COUNT(*) FROM nodes WHERE file_path = 'src/a/deploy/Job.java'");
     ASSERT_EQ(yaml, 1); /* the directory is walked */
-    ASSERT_EQ(job, 0);  /* its Java is not indexed */
+    ASSERT_GT(job, 0);
     ASSERT_STR_EQ(jt_reason(r.db, w, "Settings"), "");
     ASSERT_EQ(jt_edge(r.db, "a.Widget", "a.env.Settings"), 1);
     jt_end(&r);

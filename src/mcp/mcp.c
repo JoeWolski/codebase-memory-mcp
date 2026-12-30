@@ -7550,10 +7550,31 @@ static bool coverage_freshness_current(const char *freshness, bool content_verif
  * serving them cannot race a concurrent write. *captured_ok stays false when
  * the path never reached the file (missing, outside, not tracked,
  * unreadable). */
+#include "discover/release_headers.h"
+static const char *coverage_capture_at(cbm_store_t *store, const char *project,
+        const char *root_path, const char *rel_path, bool *outside, bool *content_verified,
+        cbm_sb_t *captured, bool *captured_ok, int fd);
+
 static const char *coverage_path_freshness_capture(cbm_store_t *store, const char *project,
                                                    const char *root_path, const char *rel_path,
                                                    bool *outside, bool *content_verified,
                                                    cbm_sb_t *captured, bool *captured_ok) {
+    int fd = -1;
+#ifdef __linux__
+    if (root_path && rel_path && !strncmp(rel_path, CBM_RELEASE_PREFIX, sizeof(CBM_RELEASE_PREFIX)-1))
+        fd = cbm_release_open(root_path, rel_path);
+#endif
+    const char *result = coverage_capture_at(store, project, root_path, rel_path, outside,
+                                            content_verified, captured, captured_ok, fd);
+#ifdef __linux__
+    if (fd >= 0) close(fd);
+#endif
+    return result;
+}
+
+static const char *coverage_capture_at(cbm_store_t *store, const char *project,
+        const char *root_path, const char *rel_path, bool *outside, bool *content_verified,
+        cbm_sb_t *captured, bool *captured_ok, int fd) {
     *outside = false;
     *content_verified = false;
     if (captured) {
@@ -7569,16 +7590,18 @@ static const char *coverage_path_freshness_capture(cbm_store_t *store, const cha
     if (n < 0 || (size_t)n >= sizeof(abs_path)) {
         return "unavailable";
     }
+    if (fd >= 0) snprintf(abs_path, sizeof(abs_path), "/proc/self/fd/%d", fd);
+    else if (!strncmp(rel_path, CBM_RELEASE_PREFIX, sizeof(CBM_RELEASE_PREFIX)-1)) return "missing";
     /* #1714: mtime_ns must come from the SAME source the indexer recorded it
      * with — cbm_path_info_utf8. Recomputing from struct stat truncates to
      * seconds on Windows (st_mtime), while the file_hashes record carries
      * FILETIME-resolution nanoseconds, so a byte-identical file never matched
      * and every path was reported metadata_changed. */
     cbm_path_info_t info;
-    if (cbm_path_info_utf8(abs_path, &info) != 0) {
+    if (cbm_release_info(abs_path, &info) != 0) {
         return "missing";
     }
-    if (!cbm_path_within_root(root_path, abs_path)) {
+    if (fd < 0 && !cbm_path_within_root(root_path, abs_path)) {
         *outside = true;
         return "outside_project";
     }
@@ -7999,7 +8022,9 @@ static char *handle_check_index_coverage(cbm_mcp_server_t *srv, const char *args
             }
             bool outside = false;
             bool content_verified = false;
-            const char *freshness =
+            if (have_project && !strncmp(rel, CBM_RELEASE_PREFIX, sizeof(CBM_RELEASE_PREFIX)-1))
+                outside = !cbm_release_allowed(proj.root_path, cbm_mcp_server_allowed_root(srv));
+            const char *freshness = outside ? "outside_project" :
                 coverage_path_freshness(store, project, have_project ? proj.root_path : NULL, rel,
                                         &outside, &content_verified);
             bool exact_path_verified = have_meta && meta.hash_records_complete &&
@@ -14884,7 +14909,7 @@ static bool add_persisted_failure_summaries(yyjson_mut_doc *doc, yyjson_mut_val 
                                             const char *logfile) {
     cbm_coverage_row_t *rows = NULL;
     int row_count = 0;
-    if (cbm_store_coverage_get(store, project, &rows, &row_count) != CBM_STORE_OK) {
+    if (cbm_store_coverage_summary(store, project, &rows, &row_count) != CBM_STORE_OK) {
         return false;
     }
 
@@ -15007,9 +15032,8 @@ static bool build_index_success_response(cbm_mcp_server_t *srv, yyjson_mut_doc *
      * say whether sixty flagged files are a rounding error or half the
      * repository; file_hashes holds exactly one row per indexed file. */
     if (store) {
-        cbm_file_hash_t *hashes = NULL;
-        int hash_count = 0;
-        if (cbm_store_get_file_hashes(store, project_name, &hashes, &hash_count) == CBM_STORE_OK) {
+        int hash_count = cbm_store_count_hashes(store, project_name);
+        if (hash_count >= 0) {
             yyjson_mut_obj_add_int(doc, root, "files_indexed", hash_count);
             /* The share, stated outright. A gate that only passes or fails
              * cannot tell anyone HOW partial the parse was, and "the graph is
@@ -15022,7 +15046,6 @@ static bool build_index_success_response(cbm_mcp_server_t *srv, yyjson_mut_doc *
                 long tenths = (long)partial * 1000 / hash_count;
                 yyjson_mut_obj_add_real(doc, root, "parse_partial_pct", (double)tenths / 10.0);
             }
-            cbm_store_free_file_hashes(hashes, hash_count);
         }
     }
     int nodes = 0;
@@ -15032,8 +15055,25 @@ static bool build_index_success_response(cbm_mcp_server_t *srv, yyjson_mut_doc *
     if (!store) {
         degraded = true;
     } else {
-        nodes = cbm_store_count_nodes(store, project_name);
-        edges = cbm_store_count_edges(store, project_name);
+        if (cbm_pipeline_patch_matches(p, store)) {
+            nodes = exp_nodes;
+            edges = exp_edges;
+        } else {
+            nodes = cbm_store_count_nodes(store, project_name);
+            edges = cbm_store_count_edges(store, project_name);
+        }
+#ifdef __linux__
+        cbm_worker_counts_t *counts = cbm_discover_worker_counts(repo_path);
+        if (counts && nodes >= 0 && edges >= 0) {
+            char generation[64];
+            counts->generation[0] = 0;
+            if (!cbm_store_generation(store, generation, sizeof(generation))) {
+                counts->nodes = nodes;
+                counts->edges = edges;
+                strcpy(counts->generation, generation);
+            }
+        }
+#endif
         if (nodes < 0) {
             degraded = true;
             nodes = 0;
@@ -16541,6 +16581,13 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
         return cbm_mcp_text_result(boundary_err, true);
     }
 
+    /* The admitting session owns the boundary. A supervised worker has a
+     * synthetic repo-only scope, not the original caller's allowed root. */
+    if (!cbm_index_worker_active() && !cbm_release_allowed(repo_path, allowed_root)) {
+        index_args_free(repo_path, mode_str, name_override);
+        return cbm_mcp_text_result("Configured header source outside allowed root", true);
+    }
+
     /* ignore_worktrees: an EXPLICIT index_repository call on a linked worktree
      * is refused with the two ways forward (per-call override, or turn the
      * setting off) rather than silently skipped — a silent success would be
@@ -16753,6 +16800,9 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
     free(name_override);
     /* Headroom follows the final project name, decided before artifact
      * bootstrap can create the first local copy of this index. */
+    char *refresh_origin = cbm_mcp_get_string_arg(args, "_cbm_index_origin");
+    cbm_pipeline_set_watcher(p, refresh_origin && !strcmp(refresh_origin, "watcher"));
+    free(refresh_origin);
     cbm_pipeline_set_background(p, background &&
                                        project_has_committed_index(cbm_pipeline_project_name(p)));
     cbm_pipeline_set_persistence(p, persistence);
@@ -17291,6 +17341,10 @@ static char *resolve_snippet_source(const char *root_path, const char *file_path
     if (!root_path || !file_path) {
         return NULL;
     }
+    if (!strncmp(file_path, CBM_RELEASE_PREFIX, sizeof(CBM_RELEASE_PREFIX)-1)) {
+        /* Only the verified, pinned capture may supply external bytes. */
+        return captured ? mcp_slice_lines(captured, start, end) : NULL;
+    }
     size_t apsz = strlen(root_path) + strlen(file_path) + MCP_SEPARATOR;
     char *abs_path = malloc(apsz);
     snprintf(abs_path, apsz, "%s/%s", root_path, file_path);
@@ -17787,6 +17841,14 @@ static const char *snippet_capture_freshness(cbm_mcp_server_t *srv, const cbm_no
                                              const char *root_path, bool *outside,
                                              bool *content_verified, bool *drift,
                                              cbm_sb_t *captured, bool *captured_ok) {
+    if (node->file_path && !strncmp(node->file_path, CBM_RELEASE_PREFIX, sizeof(CBM_RELEASE_PREFIX)-1) &&
+        !cbm_release_allowed(root_path, cbm_mcp_server_allowed_root(srv))) {
+        *captured_ok = false;
+        *outside = true;
+        *content_verified = false;
+        *drift = false;
+        return "outside_project";
+    }
     const char *freshness =
         coverage_path_freshness_capture(srv->store, node->project, root_path, node->file_path,
                                         outside, content_verified, captured, captured_ok);

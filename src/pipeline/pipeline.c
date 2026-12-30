@@ -17,8 +17,10 @@
 enum { CBM_DIR_PERMS = 0755, PL_RING = 4, PL_RING_MASK = 3, PL_SEQ_PASSES = 7 };
 #define PL_NSEC_PER_SEC 1000000000LL
 #include "pipeline/pipeline.h"
+#include "discover/release_headers.h"
 #include "pipeline/artifact.h"
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/model_cache.h"
 #include "pipeline/doc_links.h"
 #include "pipeline/include_path.h"
 #include "pipeline/lsp_surface.h"
@@ -288,7 +290,14 @@ struct cbm_pipeline {
      * database. backup_succeeded records the copy once it ran; live_noop
      * marks a run that ended on the live proof with nothing staged. */
     bool stage_backup_pending;
+    bool delta_owns_backup;
+    bool watcher;
+    cbm_file_info_t *prior_headers;
+    int prior_header_count;
     bool backup_succeeded;
+    bool workspace_only;
+    char patch_generation[64];
+    bool live_patched;
     bool live_noop;
     const char *live_db_path; /* borrowed from cbm_pipeline_run */
 
@@ -986,6 +995,61 @@ void cbm_pipeline_get_resource_violation(const cbm_pipeline_t *p,
 const char *cbm_pipeline_export_error(const cbm_pipeline_t *p) {
     return p ? p->export_error : "";
 }
+
+void cbm_pipeline_set_watcher(cbm_pipeline_t *p, bool watcher) {
+    p->watcher = watcher;
+}
+
+void cbm_pipeline_prior_headers(const cbm_pipeline_t *p, cbm_discover_opts_t *opts) {
+    if (p) {
+        opts->workspace_only = p->workspace_only;
+        opts->watcher = p->watcher;
+        opts->prior_headers = p->prior_headers;
+        opts->prior_header_count = p->prior_header_count;
+    }
+}
+
+#ifdef __linux__
+/* A retained hash is neither a path nor permission to open anything. It
+ * can only be passed through to the next generation. A repair that would
+ * consume a header must rediscover the live inventory first. */
+static void watcher_header_snapshot(cbm_pipeline_t *p, const char *path) {
+    cbm_store_t *store = cbm_store_open_path_query(path);
+    if (!store) return;
+    cbm_file_hash_t *rows = NULL;
+    int n = 0;
+    cbm_project_t project = {0};
+    if (cbm_store_get_project(store, p->project_name, &project) == CBM_STORE_OK &&
+        project.root_path && !strcmp(project.root_path, p->repo_path) &&
+        cbm_store_get_file_hashes(store, p->project_name, &rows, &n) == CBM_STORE_OK) {
+        cbm_file_info_t *list = calloc((size_t)n, sizeof(*list));
+        int count = 0;
+        bool ok = list != NULL;
+        for (int i = 0; ok && i < n; i++) {
+            const cbm_file_hash_t *row = rows + i;
+            if (strncmp(row->rel_path, CBM_RELEASE_PREFIX, sizeof(CBM_RELEASE_PREFIX)-1)) continue;
+            if (!row->sha256 || strlen(row->sha256) != 64 || row->size < 0) { ok = false; break; }
+            char token[160];
+            snprintf(token, sizeof(token), CBM_RETAINED_HEADER "%lld:%lld:%s",
+                     (long long)row->mtime_ns, (long long)row->size, row->sha256);
+            cbm_file_info_t *file = list + count++;
+            file->path = strdup(token);
+            file->rel_path = strdup(row->rel_path);
+            file->size = row->size;
+            file->mtime_ns = row->mtime_ns;
+            ok = file->path && file->rel_path;
+        }
+        if (ok && count) {
+            p->prior_headers = list;
+            p->prior_header_count = count;
+            cbm_log_info("headers.verification", "scope", "source_only", "retained", itoa_buf(count));
+        } else cbm_discover_free(list, count);
+    }
+    cbm_project_free_fields(&project);
+    cbm_store_free_file_hashes(rows, n);
+    cbm_store_close(store);
+}
+#endif
 
 void cbm_pipeline_set_background(cbm_pipeline_t *p, bool background) {
     if (p) {
@@ -2053,13 +2117,13 @@ const char *cbm_stem_marks_folder_qn(const cbm_stem_marks_t *m, const char *proj
  * the CONTAINS_FOLDER edge from its parent: from the top down, because the
  * edge needs the parent's node. A directory in `seen_dirs` is done, and so is
  * everything above it. */
-static void create_folder_chain(cbm_pipeline_t *p, const cbm_stem_marks_t *marks, const char *dir,
+static void create_folder_chain(cbm_pipeline_t *p, cbm_gbuf_t *gb, const cbm_stem_marks_t *marks, const char *dir,
                                 CBMHashTable *seen_dirs) {
     if (dir[0] == '\0' || cbm_ht_get(seen_dirs, dir)) {
         return;
     }
     const cbm_gbuf_node_t *parent =
-        cbm_gbuf_find_by_qn(p->gbuf, p->branch_qn ? p->branch_qn : p->project_name);
+        cbm_gbuf_find_by_qn(gb, p->branch_qn ? p->branch_qn : p->project_name);
     char *walk = strdup(dir);
     char *base = walk;
     while (base) {
@@ -2073,11 +2137,11 @@ static void create_folder_chain(cbm_pipeline_t *p, const cbm_stem_marks_t *marks
         bool is_new = !cbm_ht_get(seen_dirs, walk);
         if (is_new) {
             cbm_ht_set(seen_dirs, strdup(walk), intptr_to_ptr(SKIP_ONE));
-            cbm_gbuf_upsert_node(p->gbuf, "Folder", base, qn, walk, 0, 0, "{}");
+            cbm_gbuf_upsert_node(gb, "Folder", base, qn, walk, 0, 0, "{}");
         }
-        const cbm_gbuf_node_t *folder = qn ? cbm_gbuf_find_by_qn(p->gbuf, qn) : NULL;
+        const cbm_gbuf_node_t *folder = qn ? cbm_gbuf_find_by_qn(gb, qn) : NULL;
         if (is_new && folder && parent) {
-            cbm_gbuf_insert_edge(p->gbuf, parent->id, folder->id, "CONTAINS_FOLDER", "{}");
+            cbm_gbuf_insert_edge(gb, parent->id, folder->id, "CONTAINS_FOLDER", "{}");
         }
         parent = folder;
         base = NULL;
@@ -2087,6 +2151,42 @@ static void create_folder_chain(cbm_pipeline_t *p, const cbm_stem_marks_t *marks
         }
     }
     free(walk);
+}
+
+/* The ordinary delta route restores containment from an inbound snapshot.
+ * Newly added paths and changed release digests have no such snapshot. */
+void cbm_delta_relink_folders(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int count, bool additions) {
+    CBMHashTable *seen = NULL;
+    for (int i = 0; i < count; i++) {
+        const char *path = files[i].rel_path;
+        if (!additions && strncmp(path, CBM_RELEASE_PREFIX, sizeof(CBM_RELEASE_PREFIX) - 1)) continue;
+        if (!seen) seen = cbm_ht_create(CBM_SZ_64);
+        char *dir = strdup(path);
+        if (!dir || !seen) {
+            free(dir);
+            ctx->standin_failed = true;
+            break;
+        }
+        char *slash = strrchr(dir, '/');
+        if (slash) *slash = 0;
+        else *dir = 0;
+        create_folder_chain(ctx->pipeline, ctx->gbuf, ctx->stem_marks, dir, seen);
+        char buf[CBM_SZ_8K];
+        const char *parent = !*dir ? (ctx->pipeline->branch_qn ? ctx->pipeline->branch_qn : ctx->project_name)
+                                   : cbm_stem_marks_folder_qn(ctx->stem_marks, ctx->project_name,
+                                                     dir, buf, sizeof(buf));
+        char *qn = cbm_pipeline_fqn_compute(ctx->project_name, path, "__file__");
+        const cbm_gbuf_node_t *folder = parent ? cbm_gbuf_find_by_qn(ctx->gbuf, parent) : NULL;
+        const cbm_gbuf_node_t *file = qn ? cbm_gbuf_find_by_qn(ctx->gbuf, qn) : NULL;
+        if (file && folder)
+            cbm_gbuf_insert_edge(ctx->gbuf, folder->id, file->id, "CONTAINS_FILE", "{}");
+        else
+            ctx->standin_failed = true;
+        free(qn);
+        free(dir);
+    }
+    if (seen) cbm_ht_foreach(seen, free_seen_dir_key, NULL);
+    cbm_ht_free(seen);
 }
 
 /* Create Project, Folder/Package, and File nodes in the graph buffer. */
@@ -2163,7 +2263,7 @@ static int pass_structure(cbm_pipeline_t *p, const cbm_stem_marks_t *marks,
         }
 
         /* Walk up directory chain, creating Folder nodes */
-        create_folder_chain(p, marks, dir, seen_dirs);
+        create_folder_chain(p, p->gbuf, marks, dir, seen_dirs);
 
         /* Now create the CONTAINS_FILE edge */
         const cbm_gbuf_node_t *fnode = cbm_gbuf_find_by_qn(p->gbuf, file_qn);
@@ -2523,6 +2623,7 @@ static void predump_sem(cbm_pipeline_ctx_t *ctx) {
     cbm_pipeline_pass_semantic_edges(ctx);
 }
 static void predump_cfg(cbm_pipeline_ctx_t *ctx) {
+    cbm_pipeline_build_links(ctx);
     cbm_pipeline_pass_configlink(ctx);
 }
 static void predump_operator(cbm_pipeline_ctx_t *ctx) {
@@ -2905,7 +3006,7 @@ CBMMacroTable *cbm_build_macro_table_from_files(const cbm_file_info_t *files, in
                                 strcmp(strrchr(files[i].path, '.'), ".inc") == 0)) {
             continue;
         }
-        FILE *f = cbm_fopen(files[i].path, "rb");
+        FILE *f = cbm_discovered_open(files[i].path);
         if (!f) {
             continue;
         }
@@ -3324,10 +3425,10 @@ static bool adr_migrate_before_delete(const char *db_path) {
 }
 
 static int remove_stage_files(const char *stage_path);
+static bool db_sidecars_absent(const char *db_path);
 
-/* Copy the live generation into this run's stage: every route except the
- * live no-op works on that copy. A failed copy behaves as the eager copy it
- * replaces did: the stage files go (the name and its lock stay this run's,
+/* Copy the live generation only for routes requiring a private stage.
+ * On failure, the stage files go (the name and its lock stay this run's,
  * the rebuilt generation is renamed over it later) and the run has no
  * previous generation, so it rebuilds in full. */
 static void materialize_stage_backup(cbm_pipeline_t *p) {
@@ -3341,6 +3442,24 @@ static void materialize_stage_backup(cbm_pipeline_t *p) {
     p->existing_generation = p->backup_succeeded;
 }
 
+/* The outer publication already made a transactionally consistent private
+ * backup. Only move that unpublished file. Direct incremental callers and
+ * frozen artifact builders must still clone their input. */
+bool cbm_pipeline_take_delta_backup(cbm_pipeline_t *p, const char *path, char **stage) {
+    if (!p->backup_succeeded || !p->live_db_path || !p->db_path || p->frozen ||
+        strcmp(path, p->db_path) || !strcmp(path, p->live_db_path)) return false;
+    char *dest = cbm_pipeline_create_staging_path(path);
+    if (!dest) return false;
+    if (cbm_rename_replace(path, dest)) {
+        cbm_pipeline_discard_stage(dest);
+        free(dest);
+        return false;
+    }
+    *stage = dest;
+    p->delta_owns_backup = true;
+    return true;
+}
+
 /* The live generation is provably current: read-only, it passes the shallow
  * integrity and format checks the staged route applies to its copy, and the
  * exact semantic-manifest test the staged route would answer no-op with. A
@@ -3348,7 +3467,7 @@ static void materialize_stage_backup(cbm_pipeline_t *p) {
  * so the run ends here with nothing copied, sealed or renamed. Any doubt
  * answers false and the run copies and routes exactly as before. */
 static bool live_generation_current(cbm_pipeline_t *p, const cbm_file_hash_t *baseline_manifest,
-                                    int baseline_count) {
+                                    int baseline_count, cbm_manifest_hint_t *hint) {
     struct stat db_st;
     if (!p->live_db_path || stat(p->live_db_path, &db_st) != 0) {
         return false;
@@ -3363,7 +3482,7 @@ static bool live_generation_current(cbm_pipeline_t *p, const cbm_file_hash_t *ba
         cbm_store_get_format_version(store, &fmt);
         current =
             fmt == CBM_INDEX_FORMAT_VERSION &&
-            cbm_pipeline_incremental_generation_exact(p, store, baseline_manifest, baseline_count);
+            cbm_pipeline_incremental_generation_exact(p, store, baseline_manifest, baseline_count, hint);
     }
     cbm_store_close(store);
     return current;
@@ -3376,7 +3495,8 @@ static int try_incremental_or_delete_db(cbm_pipeline_t *p, cbm_file_info_t *file
                                         const cbm_file_hash_t *baseline_manifest,
                                         int baseline_count, bool force_full_on_mismatch) {
     if (p->stage_backup_pending) {
-        if (live_generation_current(p, baseline_manifest, baseline_count)) {
+        cbm_manifest_hint_t hint = {0};
+        if (!p->workspace_only && live_generation_current(p, baseline_manifest, baseline_count, &hint)) {
             p->stage_backup_pending = false;
             p->live_noop = true;
             cbm_log_info("pipeline.route", "path", "incremental_manifest", "generation", "live");
@@ -3384,6 +3504,39 @@ static int try_incremental_or_delete_db(cbm_pipeline_t *p, cbm_file_info_t *file
                          "live");
             return 0;
         }
+#ifdef __linux__
+        struct stat live;
+        if (!force_full_on_mismatch && !p->persistence && !p->before_publish_hook && !p->rename_hook &&
+            !p->frozen && !lstat(p->live_db_path, &live) &&
+            S_ISREG(live.st_mode) && live.st_nlink == 1) {
+            int rc = cbm_pipeline_try_leaf(p, p->live_db_path, files, file_count,
+                                               baseline_manifest, baseline_count, p->workspace_only, &hint);
+            if (rc == CBM_PIPELINE_FORCE_FULL_REINDEX && !p->workspace_only) {
+                rc = cbm_pipeline_run_incremental(p, p->live_db_path, files, file_count,
+                                                  baseline_manifest, baseline_count, false, true);
+            }
+            if (rc == CBM_PIPELINE_FORCE_FULL_REINDEX) {
+                /* A validated live baseline already declined repair. Do not
+                 * copy it just to repeat the plan and discard the copy.
+                 * Retained inputs must first retry with live discovery. */
+                if (p->workspace_only || p->prior_header_count) return rc;
+                if (!adr_migrate_before_delete(p->db_path)) return CBM_PIPELINE_ABORT_PRESERVE_DB;
+                if (db_sidecars_absent(p->live_db_path)) {
+                    p->stage_backup_pending = false;
+                    return rc;
+                }
+                /* An upgrade can leave committed pages in a WAL. Preserve
+                 * the existing backup and checkpoint protocol in that case. */
+                rc = CBM_PIPELINE_NEEDS_STAGE;
+            }
+            if (rc != CBM_PIPELINE_NEEDS_STAGE) {
+                p->live_patched = rc == 0;
+                p->stage_backup_pending = false;
+                return rc;
+            }
+        }
+#endif
+        if (p->workspace_only) return CBM_PIPELINE_FORCE_FULL_REINDEX;
         materialize_stage_backup(p);
     }
     if (!p->existing_generation) {
@@ -3443,14 +3596,24 @@ static int try_incremental_or_delete_db(cbm_pipeline_t *p, cbm_file_info_t *file
 
     cbm_log_info("pipeline.route", "path", "incremental_manifest");
     int rc = cbm_pipeline_run_incremental(p, db_path, files, file_count, baseline_manifest,
-                                          baseline_count, force_full_on_mismatch);
+                                          baseline_count, force_full_on_mismatch, false);
+    if (p->delta_owns_backup) {
+        p->delta_owns_backup = false;
+        /* A declined repair discarded its private stage. Restore the original
+         * backup before normal full-rebuild handling migrates any legacy ADR. */
+        if (rc == CBM_PIPELINE_FORCE_FULL_REINDEX &&
+            cbm_store_backup_path(p->live_db_path, db_path) != CBM_STORE_OK) {
+            free(db_path);
+            return CBM_PIPELINE_ABORT_PRESERVE_DB;
+        }
+    }
     /* Delete the existing generation ONLY when we are about to rebuild it.
      * On main this was guarded by an early `return rc` for the incremental
      * path; this function has no such early return, so the delete must be
      * conditional. Unconditionally removing it destroys the database on the
      * no-op and successful-incremental routes -- the pipeline reports success
      * while every later reader finds no store. */
-    if (rc == CBM_PIPELINE_FORCE_FULL_REINDEX) {
+    if (rc == CBM_PIPELINE_FORCE_FULL_REINDEX && !p->prior_header_count) {
         /* Carry a legacy ADR into the sidecar before deleting the old graph DB;
          * preserve and abort if that fails. The sidecar survives the delete
          * (cbm_remove_db_sidecars strips only -wal/-shm/-journal). */
@@ -3939,32 +4102,13 @@ static int publish_doc_links(cbm_store_t *store, const cbm_pipeline_generation_t
     return rc;
 }
 
-/* Complete and publish an already-materialized staging database: metadata
- * writes, FTS policy, integrity, seal, then the shared finalize leg. Takes
- * ownership of stage_path (frees it on every path). fts_wholesale selects
- * the dump path's delete-all-and-rebuild; the delta path passes false
- * because its patch step already wrote row-level FTS inserts for exactly
- * the nodes it created. */
-static int publish_staged_impl(char *stage_path, const cbm_pipeline_generation_t *generation,
-                               bool fts_wholesale, bool destination_known_healthy,
-                               cbm_pipeline_t *frozen) {
+/* Both publication modes must advance the same metadata, diagnostics and
+ * search indexes before their respective commit points. */
+bool cbm_pipeline_write_metadata(cbm_store_t *store, const cbm_pipeline_generation_t *generation,
+                                 bool fts_wholesale) {
     struct timespec t_pub;
     cbm_clock_gettime(CLOCK_MONOTONIC, &t_pub);
-    cbm_store_t *store = cbm_store_open_path(stage_path);
-    if (!store) {
-        discard_generation_frozen(stage_path, frozen);
-        free(stage_path);
-        return CBM_PIPELINE_PERSIST_FAILED;
-    }
-    /* No synchronous=FULL for these writes (#1419): the stage is private until
-     * the atomic rename and a crash discards it, so an fsync per WAL commit
-     * protects nothing here. The store's NORMAL level is SQLite's
-     * corruption-safe setting under WAL, and cbm_store_seal_for_atomic_publish()
-     * raises this connection to FULL for the checkpoint that makes the
-     * published file durable. */
-    bool ok = cbm_store_delete_file_hashes(store, generation->project) == CBM_STORE_OK &&
-              cbm_store_upsert_file_hash_batch(store, generation->manifest,
-                                               generation->manifest_count) == CBM_STORE_OK;
+    bool ok = true;
     /* LSP surfaces belong to the generation: written inside the same staging
      * store, before the atomic rename, so graph and surface data can never
      * publish separately. The delete guards the incremental path, whose
@@ -4008,14 +4152,18 @@ static int publish_staged_impl(char *stage_path, const cbm_pipeline_generation_t
     meta.coverage_version = CBM_SEMANTIC_INDEX_VERSION;
     meta.hash_records_complete = true;
     if (!have_project_info ||
-        cbm_store_coverage_replace_ex(store, generation->project, generation->coverage,
-                                      generation->coverage_count, &meta) != CBM_STORE_OK) {
+        (generation->previous_coverage
+             ? cbm_store_coverage_patch(store, generation->project, generation->previous_coverage,
+                                        generation->previous_coverage_count, generation->coverage,
+                                        generation->coverage_count, &meta)
+             : cbm_store_coverage_replace_ex(store, generation->project, generation->coverage,
+                                              generation->coverage_count, &meta)) != CBM_STORE_OK) {
         ok = false;
     }
     if (have_project_info) {
         cbm_project_free_fields(&project_info);
     }
-    cbm_log_info("publish.timing", "block", "coverage_replace", "elapsed_ms",
+    cbm_log_info("publish.timing", "block", generation->previous_coverage ? "coverage_patch" : "coverage_replace", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t_pub)));
     cbm_clock_gettime(CLOCK_MONOTONIC, &t_pub);
     /* Unresolved doc-comment references belong to the generation, like its
@@ -4050,6 +4198,42 @@ static int publish_staged_impl(char *stage_path, const cbm_pipeline_generation_t
     }
     cbm_log_info("publish.timing", "block", "integrity", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t_pub)));
+    return ok;
+}
+
+/* Complete and publish an already-materialized staging database: metadata
+ * writes, FTS policy, integrity, seal, then the shared finalize leg. Takes
+ * ownership of stage_path (frees it on every path). fts_wholesale selects
+ * the dump path's delete-all-and-rebuild; the delta path passes false
+ * because its patch step already wrote row-level FTS inserts for exactly
+ * the nodes it created. */
+static int publish_staged_impl(char *stage_path, const cbm_pipeline_generation_t *generation,
+                               bool fts_wholesale, bool destination_known_healthy,
+                               cbm_pipeline_t *frozen) {
+    struct timespec t_pub;
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t_pub);
+    cbm_store_t *store = cbm_store_open_path(stage_path);
+    if (!store) {
+        discard_generation_frozen(stage_path, frozen);
+        free(stage_path);
+        return CBM_PIPELINE_PERSIST_FAILED;
+    }
+    /* No synchronous=FULL for these writes (#1419): the stage is private until
+     * the atomic rename and a crash discards it, so an fsync per WAL commit
+     * protects nothing here. The store's NORMAL level is SQLite's
+     * corruption-safe setting under WAL, and cbm_store_seal_for_atomic_publish()
+     * raises this connection to FULL for the checkpoint that makes the
+     * published file durable. */
+    bool ok = cbm_store_delete_file_hashes(store, generation->project) == CBM_STORE_OK &&
+              cbm_store_upsert_file_hash_batch(store, generation->manifest,
+                                               generation->manifest_count) == CBM_STORE_OK;
+    if (ok && fts_wholesale && generation->gbuf && cbm_gbuf_model(generation->gbuf)) {
+        ok = cbm_store_begin(store) == CBM_STORE_OK &&
+             cbm_model_save(store, generation->gbuf, generation->project) &&
+             cbm_store_commit(store) == CBM_STORE_OK;
+        if (!ok) cbm_store_rollback(store);
+    }
+    if (ok) ok = cbm_pipeline_write_metadata(store, generation, fts_wholesale);
     cbm_clock_gettime(CLOCK_MONOTONIC, &t_pub);
     if (ok && cbm_store_seal_for_atomic_publish(store) != CBM_STORE_OK) {
         ok = false;
@@ -4531,6 +4715,7 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
     CBM_PROF_START(t_discover);
     p->resource_violation = (cbm_index_resource_violation_t){0};
     cbm_discover_opts_t opts = {
+        .release_headers = true,
         .mode = p->requested_mode,
         .ignore_file = NULL,
         .max_file_size = 0,
@@ -4540,6 +4725,7 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
     };
     cbm_file_info_t *files = NULL;
     int file_count = 0;
+    cbm_pipeline_prior_headers(p, &opts);
     /* Capture skipped subtrees on the pipeline so the MCP layer can report
      * which directories were excluded (#411), plus the individually-ignored
      * files (#963 "purposely not indexed"). Replace any prior lists (e.g. a
@@ -4605,6 +4791,10 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
         goto cleanup;
     }
 
+    if (p->workspace_only || p->prior_header_count) goto cleanup;
+    if (!p->frozen && !mode_promoted)
+        cbm_header_terms_build(p->repo_path, files, file_count, baseline_manifest, baseline_count);
+
     /* A changed downgrade rebuilds the complete graph at the stored effective
      * mode. Keep the requested discovery lists to report the caller's scope. */
     if (mode_promoted) {
@@ -4667,6 +4857,8 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
         .project_name = p->project_name,
         .repo_path = p->repo_path,
         .indexed_files = indexed_files,
+        .parse_manifest = baseline_manifest,
+        .parse_manifest_count = baseline_count,
         .gbuf = p->gbuf,
         .registry = p->registry,
         .cancelled = p->cancelled,
@@ -5516,6 +5708,27 @@ static int finish_live_noop(cbm_pipeline_t *p, const char *final_path) {
     return rc;
 }
 
+bool cbm_pipeline_patch_matches(const cbm_pipeline_t *p, cbm_store_t *store) {
+    char actual[64];
+    return p && p->live_patched && p->patch_generation[0] == 'u' &&
+           !cbm_store_generation(store, actual, sizeof(actual)) && !strcmp(p->patch_generation, actual);
+}
+
+int cbm_pipeline_commit_patch(cbm_pipeline_t *p, cbm_store_t *store, const char *path) {
+    cbm_userconfig_t *fresh = cbm_userconfig_load_with_source(p->repo_path);
+    bool valid = cbm_pipeline_project_source_matches(p, fresh);
+    cbm_userconfig_free(fresh);
+    if (!valid) return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    int rc = cbm_pipeline_storage_admit(p, CBM_PIPELINE_STORAGE_GROWTH, path, p->db_path);
+    if (!rc) rc = cbm_pipeline_storage_admit(p, CBM_PIPELINE_STORAGE_PREPUBLISH, path, p->db_path);
+    if (rc) return rc;
+    if (cbm_store_generation(store, p->patch_generation, sizeof(p->patch_generation)))
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    if (check_cancel(p) || (p->publish_gate && !p->publish_gate(p->publish_gate_ctx)))
+        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+    return cbm_store_commit_patch(store) == CBM_STORE_OK ? 0 : CBM_PIPELINE_PERSIST_FAILED;
+}
+
 int cbm_pipeline_run(cbm_pipeline_t *p) {
     /* Per-index attribution: peaks and phase totals are about THIS index, not
      * the process history, so they start clean here. The first mark opens
@@ -5565,12 +5778,41 @@ int cbm_pipeline_run(cbm_pipeline_t *p) {
         free(final_path);
         return CBM_NOT_FOUND;
     }
+    p->live_patched = false;
     p->stage_backup_pending = final_existed;
     p->backup_succeeded = false;
     p->live_noop = false;
     p->live_db_path = final_path;
     cbm_log_debug("pipeline.setup", "step", "staged");
+#ifdef __linux__
+    p->workspace_only = p->watcher && final_existed && cbm_discover_worker_pending(p->repo_path) &&
+                        !cbm_index_policy_discovery_enabled(&p->resource_policy);
+    if (p->watcher && final_existed && !p->workspace_only) watcher_header_snapshot(p, final_path);
+#endif
     int rc = cbm_pipeline_run_staged(p);
+#ifdef __linux__
+    if (p->workspace_only) {
+        p->workspace_only = false;
+        if (rc == CBM_PIPELINE_FORCE_FULL_REINDEX) {
+            pipeline_release_test_config(p);
+            watcher_header_snapshot(p, final_path);
+            rc = cbm_pipeline_run_staged(p);
+        }
+    }
+#endif
+    if (p->prior_header_count) {
+        cbm_discover_free(p->prior_headers, p->prior_header_count);
+        p->prior_headers = NULL;
+        p->prior_header_count = 0;
+        if (rc == CBM_PIPELINE_FORCE_FULL_REINDEX) {
+            cbm_log_info("headers.verification", "scope", "live", "reason", "broad_relink");
+            pipeline_release_test_config(p);
+            /* A retained header could be a consumer. Retry the same delta
+             * against live discovery before considering a full rebuild. */
+            p->existing_generation = p->backup_succeeded;
+            rc = cbm_pipeline_run_staged(p);
+        }
+    }
     free(p->db_path);
     p->db_path = configured_db_path;
     bool backup_succeeded = p->backup_succeeded;
@@ -5578,6 +5820,15 @@ int cbm_pipeline_run(cbm_pipeline_t *p) {
     p->stage_backup_pending = false;
     p->live_noop = false;
     p->live_db_path = NULL;
+
+    if (p->live_patched) {
+        cleanup_staging_db(staging_path);
+        free(staging_path);
+        rc = export_after_publish(p, final_path);
+        free(final_path);
+        pipeline_release_test_config(p);
+        return rc;
+    }
 
     /* Report WHY the run stopped. Everything below happens before the final
      * rename, so the live database is still the previous generation and an

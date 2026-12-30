@@ -597,7 +597,51 @@ static const char *const kImportanceRecomputeSQL =
     "UPDATE nodes SET properties = COALESCE(cbm_imp_set(properties, agg.score), properties)"
     " FROM agg WHERE nodes.id = agg.id";
 
-int cbm_pipeline_importance_recompute_store(cbm_store_t *store, const char *project) {
+/* Capture actual changes, including cascaded edge deletions and inbound
+ * repairs, on this private connection only. Old and new endpoint ids are
+ * both needed when an edit splits a component or removes the last edge. */
+int cbm_delta_track_scores(cbm_store_t *store) {
+    static const char hooks[] =
+        "CREATE TEMP TABLE score_names(name TEXT PRIMARY KEY);"
+        "CREATE TEMP TABLE score_targets(id INTEGER PRIMARY KEY);"
+        "CREATE TEMP TABLE call_seeds(id INTEGER PRIMARY KEY);"
+        "CREATE TEMP TRIGGER score_add AFTER INSERT ON main.nodes BEGIN "
+        " INSERT OR IGNORE INTO score_names VALUES(new.name);"
+        " INSERT OR IGNORE INTO call_seeds SELECT new.id WHERE new.label IN ('Function','Method');"
+        "END;"
+        "CREATE TEMP TRIGGER score_drop BEFORE DELETE ON main.nodes BEGIN "
+        " INSERT OR IGNORE INTO score_names VALUES(old.name);"
+        "END;"
+        "CREATE TEMP TRIGGER score_edge_add AFTER INSERT ON main.edges"
+        " WHEN new.type IN ('CALLS','USAGE','TESTS') BEGIN "
+        " INSERT OR IGNORE INTO score_targets VALUES(new.target_id);"
+        " INSERT OR IGNORE INTO call_seeds SELECT new.source_id WHERE new.type='CALLS';"
+        " INSERT OR IGNORE INTO call_seeds SELECT new.target_id WHERE new.type='CALLS';"
+        "END;"
+        "CREATE TEMP TRIGGER score_edge_drop BEFORE DELETE ON main.edges"
+        " WHEN old.type IN ('CALLS','USAGE','TESTS') BEGIN "
+        " INSERT OR IGNORE INTO score_targets VALUES(old.target_id);"
+        " INSERT OR IGNORE INTO call_seeds SELECT old.source_id WHERE old.type='CALLS';"
+        " INSERT OR IGNORE INTO call_seeds SELECT old.target_id WHERE old.type='CALLS';"
+        "END;";
+    return sqlite3_exec(cbm_store_get_db(store), hooks, NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
+}
+
+static const char *const delta_scores =
+    "WITH affected AS MATERIALIZED (SELECT id FROM score_targets UNION"
+    " SELECT n.id FROM score_names s CROSS JOIN nodes n INDEXED BY idx_nodes_name"
+    " ON n.project=?1 AND n.name=s.name),"
+    " agg AS MATERIALIZED (SELECT n.id,n.properties,cbm_imp_score(n.name,n.file_path,"
+    "(SELECT count(*) FROM edges INDEXED BY idx_edges_target_type WHERE project=?1 AND target_id=n.id AND type IN ('CALLS','USAGE')),"
+    "(SELECT count(DISTINCT file_path) FROM nodes INDEXED BY idx_nodes_name WHERE project=?1 AND name=n.name"
+    " AND instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"')=0),"
+    "(SELECT count(*) FROM edges INDEXED BY idx_edges_target_type WHERE project=?1 AND target_id=n.id AND type='TESTS')) AS score"
+    " FROM affected a CROSS JOIN nodes n ON n.id=a.id AND n.project=?1"
+    " WHERE n.label IN ('Function','Method','Class'))"
+    " UPDATE nodes SET properties=COALESCE(cbm_imp_set(nodes.properties,agg.score),nodes.properties)"
+    " FROM agg WHERE nodes.id IN (SELECT id FROM agg) AND nodes.id=agg.id AND cbm_imp_changed(agg.properties,agg.score)!=0";
+
+static int apply_scores(cbm_store_t *store, const char *project, const char *sql) {
     if (!store || !project) {
         return -1;
     }
@@ -618,7 +662,7 @@ int cbm_pipeline_importance_recompute_store(cbm_store_t *store, const char *proj
         return -1;
     }
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(db, kImportanceRecomputeSQL, -1, &st, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
         cbm_log_error("importance.store_prepare_failed", "err", sqlite3_errmsg(db));
         cbm_store_rollback(store);
         return -1;
@@ -639,4 +683,12 @@ int cbm_pipeline_importance_recompute_store(cbm_store_t *store, const char *proj
     atomic_fetch_add_explicit(&g_importance_store_rows, rows, memory_order_relaxed);
     cbm_log_info("pass.importance_store", "symbols", itoa_imp(rows));
     return 0;
+}
+
+int cbm_pipeline_importance_recompute_store(cbm_store_t *store, const char *project) {
+    return apply_scores(store, project, kImportanceRecomputeSQL);
+}
+
+int cbm_delta_score_update(cbm_store_t *store, const char *project) {
+    return apply_scores(store, project, delta_scores);
 }

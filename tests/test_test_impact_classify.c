@@ -135,10 +135,10 @@ static const tic_policy_t TIC_POLICY[] = {
     {".cbmignore", "!deployed/\n", false},
     {"deploy/bootstrap", "#!/bin/sh\nkubectl apply -f k8s\n", true}, /* shell by its shebang */
     {"deploy/chart/Chart.yaml", "apiVersion: v2\nname: web\n", true},
-    {"deploy/chart/hook.py", "def hook():\n    pass\n", false},
+    {"deploy/chart/hook.py", "def hook():\n    pass\n", true},
     {"deploy/k8s/app.yaml", "apiVersion: v1\nkind: ConfigMap\n", true},
-    {"deploy/main.go", "package deploy\n", false},
-    {"deploy/run", "#!/usr/bin/env python3\nprint(1)\n", false}, /* Python by its shebang */
+    {"deploy/main.go", "package deploy\n", true},
+    {"deploy/run", "#!/usr/bin/env python3\nprint(1)\n", true}, /* Python by its shebang */
     /* `!deployed/` in .cbmignore lifts the rule for that directory, as it
      * un-skipped any built-in skip directory before */
     {"deployed/Dockerfile", "FROM alpine:3.20\n", true},
@@ -216,13 +216,12 @@ TEST(test_impact_classify_matches_discovery_in_deploy_and_env) {
                                 &inventory, &ledger, &disagreements, &unexpected));
     NI_CHECK(disagreements == 0);
     NI_CHECK(unexpected == 0);
-    /* How each was dropped: program source in deploy/ was reached and
-     * classified (a ledger row with no language), a virtual environment is an
-     * excluded subtree (no row). */
+    /* deploy sources retain their language, including executable scripts. */
+    const CBMLanguage expected[] = {CBM_LANG_PYTHON, CBM_LANG_GO, CBM_LANG_PYTHON};
     const char *reached[] = {"deploy/chart/hook.py", "deploy/main.go", "deploy/run"};
     for (size_t i = 0; i < sizeof(reached) / sizeof(reached[0]); i++) {
         const cbm_test_impact_classified_t *row = tic_row(ledger, &n, reached[i]);
-        NI_CHECK(row && row->language == CBM_LANG_COUNT);
+        NI_CHECK(row && row->language == expected[i]);
     }
     const cbm_test_impact_classified_t *yaml = tic_row(ledger, &n, "deploy/k8s/app.yaml");
     const cbm_test_impact_classified_t *script = tic_row(ledger, &n, "deploy/bootstrap");

@@ -50,6 +50,9 @@ void cbm_index_set_worker_role_options(bool is_worker, const char *response_out,
                                        const char *marker_file, const char *quarantine_file,
                                        size_t memory_budget_bytes, const char *stage_token);
 bool cbm_index_worker_active(void);
+#ifdef __linux__
+bool cbm_index_worker_pool_init(int *argc, char ***argv);
+#endif
 const char *cbm_index_worker_response_out(void);
 size_t cbm_index_worker_memory_budget_bytes(void);
 

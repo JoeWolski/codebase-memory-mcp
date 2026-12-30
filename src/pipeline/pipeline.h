@@ -85,6 +85,8 @@ void cbm_pipeline_get_resource_violation(const cbm_pipeline_t *p,
                                          cbm_index_resource_violation_t *violation);
 /* Mark work that runs without a waiting user. Background pipelines reserve
  * CPU headroom; foreground pipelines retain the initial-index all-core policy. */
+/* A watcher may carry forward prior dependency hashes for source-only work. */
+void cbm_pipeline_set_watcher(cbm_pipeline_t *p, bool watcher);
 void cbm_pipeline_set_background(cbm_pipeline_t *p, bool background);
 
 /* Resolve the worker policy for this pipeline, including environment and
@@ -174,6 +176,8 @@ bool cbm_pipeline_had_format_migration(const cbm_pipeline_t *p);
 
 /* Committed node/edge counts captured at dump time (-1 when dump did not run).
  * Nodes are the #334 plausibility-gate axis; edges are informational only. */
+/* True only for the exact transaction just committed and reopened. */
+bool cbm_pipeline_patch_matches(const cbm_pipeline_t *p, cbm_store_t *store);
 void cbm_pipeline_get_committed_counts(const cbm_pipeline_t *p, int *nodes, int *edges);
 
 /* ── Per-file indexing failures (Stage 2 / Track B) ─────────────── */

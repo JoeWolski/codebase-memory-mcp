@@ -7,9 +7,12 @@
  *
  * Runs as a post-pass after enrichment (both full and incremental).
  */
+#include "store/store.h"
+#include "sqlite3.h"
 #include "foundation/constants.h"
 #include "foundation/mem_core.h"
 #include "pipeline/pipeline.h"
+#include "pipeline/model_cache.h"
 #include <stdint.h>
 #include "pipeline/pipeline_internal.h"
 #include "graph_buffer/graph_buffer.h"
@@ -88,6 +91,7 @@ enum { FP_ENTRY_INIT_CAP = 256, FP_ENTRY_GROW = 2, PROPS_BUF_LEN = 256 };
 typedef struct {
     int64_t node_id;
     cbm_minhash_t fp;
+    bool skip;
     const char *file_path;
     const char *ext;
     const char *qn; /* canonical ordering + pair-ownership (determinism) */
@@ -130,9 +134,14 @@ static int collect_fp_entries(cbm_gbuf_t *gbuf, fp_entry_t **out_entries) {
             cbm_minhash_t fp;
             /* Pairs and per-node neighbour sets: a node only typed rules reach
              * takes no part (cbm.h CBM_PROP_TYPED_ONLY). */
-            if (!cbm_gbuf_node_name_lookup(n) || !parse_fp_from_props(n->properties_json, &fp)) {
-                continue;
-            }
+            if (!cbm_gbuf_node_name_lookup(n)) continue;
+            cbm_model_cache_t *cache = cbm_gbuf_model(gbuf);
+            cbm_model_doc_t *doc = cache && cache->loaded ?
+                                   cbm_ht_get(cache->docs, n->qualified_name) : NULL;
+            if (doc && !doc->dirty) {
+                if (!doc->features.has_minhash) continue;
+                memcpy(fp.values, doc->features.minhash, sizeof(fp.values));
+            } else if (!parse_fp_from_props(n->properties_json, &fp)) continue;
             if (count >= cap) {
                 int new_cap = cap < FP_ENTRY_INIT_CAP ? FP_ENTRY_INIT_CAP : cap * FP_ENTRY_GROW;
                 fp_entry_t *grown = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, entries,
@@ -223,6 +232,7 @@ static void sim_query_worker(int worker_id, void *ctx_ptr) {
             break;
         }
 
+        if (sc->entries[i].skip) continue;
         int ec = atomic_load_explicit(&sc->edge_counts[i], memory_order_relaxed);
         if (ec >= CBM_MINHASH_MAX_EDGES_PER_NODE) {
             continue;
@@ -290,7 +300,34 @@ static int merge_sim_edges(cbm_gbuf_t *gbuf, sim_edge_buf_t *worker_bufs, int wo
 
 /* ── Pass entry point ────────────────────────────────────────────── */
 
-int cbm_pipeline_pass_similarity(cbm_pipeline_ctx_t *ctx) {
+/* A source owns its outgoing cap. Requery all its bands if even one
+ * changed, including formerly overfull buckets and candidates previously
+ * beyond the cap. Unaffected sources keep their committed outgoing rows. */
+static bool select_sources(sqlite3 *db, fp_entry_t *entries, int count,
+                           cbm_lsh_mask_t *changed, cbm_lsh_mask_t *needed) {
+    sqlite3_stmt *st = NULL;
+    int rc;
+    const char *sql = "INSERT INTO similarity_sources VALUES(?1)";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return false;
+    int selected = 0;
+    for (int i = 0; i < count; i++) {
+        entries[i].skip = !cbm_lsh_intersects(changed, &entries[i].fp);
+        if (entries[i].skip) continue;
+        cbm_lsh_mark(needed, &entries[i].fp);
+        selected++;
+        rc = sqlite3_bind_int64(st, 1, entries[i].node_id);
+        if (rc != SQLITE_OK || sqlite3_step(st) != SQLITE_DONE || sqlite3_reset(st) != SQLITE_OK) {
+            sqlite3_finalize(st);
+            return false;
+        }
+    }
+    sqlite3_finalize(st);
+    cbm_log_info("similarity.repair", "sources", itoa_log(selected));
+    return true;
+}
+
+static int run_similarity(cbm_pipeline_ctx_t *ctx, sqlite3 *db, cbm_lsh_mask_t *changed,
+                          cbm_lsh_mask_t *needed) {
     cbm_log_info("pass.start", "pass", "similarity");
 
     cbm_gbuf_t *gbuf = ctx->gbuf;
@@ -303,6 +340,10 @@ int cbm_pipeline_pass_similarity(cbm_pipeline_ctx_t *ctx) {
 
     cbm_log_info("pass.similarity.collected", "nodes_with_fp", itoa_log(entry_count));
 
+    if (changed && !select_sources(db, entries, entry_count, changed, needed)) {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, entries);
+        return CBM_NOT_FOUND;
+    }
     if (entry_count < MIN_FP_ENTRIES) {
         cbm_free(CBM_MEM_CLASS_SEMANTIC, entries);
         cbm_log_info("pass.done", "pass", "similarity", "edges", "0");
@@ -328,7 +369,12 @@ int cbm_pipeline_pass_similarity(cbm_pipeline_ctx_t *ctx) {
             .file_ext = entries[i].ext,
             .qualified_name = entries[i].qn,
         };
-        cbm_lsh_insert(lsh, &lsh_entries[i]);
+        if (!cbm_lsh_insert_selected(lsh, &lsh_entries[i], needed)) {
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, lsh_entries);
+            cbm_free(CBM_MEM_CLASS_SEMANTIC, entries);
+            cbm_lsh_free(lsh);
+            return CBM_NOT_FOUND;
+        }
     }
     CBM_PROF_END_N("similarity", "2_lsh_build_seq", t_lsh_build, entry_count);
 
@@ -368,4 +414,34 @@ int cbm_pipeline_pass_similarity(cbm_pipeline_ctx_t *ctx) {
     cbm_free(CBM_MEM_CLASS_SEMANTIC, entries);
     cbm_lsh_free(lsh);
     return 0;
+}
+
+int cbm_pipeline_pass_similarity(cbm_pipeline_ctx_t *ctx) {
+    return run_similarity(ctx, NULL, NULL, NULL);
+}
+
+int cbm_pipeline_repair_similarity(cbm_pipeline_ctx_t *ctx, cbm_store_t *store) {
+    sqlite3 *db = cbm_store_get_db(store);
+    if (sqlite3_exec(db, "CREATE TEMP TABLE similarity_sources(id INTEGER PRIMARY KEY)",
+                     NULL, NULL, NULL) != SQLITE_OK) return CBM_NOT_FOUND;
+    sqlite3_stmt *st = NULL;
+    const char *sql = "SELECT properties FROM old_props UNION ALL SELECT properties"
+                      " FROM model_nodes WHERE label IN ('Function','Method')";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return CBM_NOT_FOUND;
+    int rc;
+    cbm_lsh_mask_t *changed = NULL;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        cbm_minhash_t fp;
+        if (!parse_fp_from_props((const char *)sqlite3_column_text(st, 0), &fp)) continue;
+        if (!changed) changed = cbm_lsh_mask_new();
+        if (!changed) break;
+        cbm_lsh_mark(changed, &fp);
+    }
+    sqlite3_finalize(st);
+    cbm_lsh_mask_t *needed = changed ? cbm_lsh_mask_new() : NULL;
+    int result = rc != SQLITE_DONE ? CBM_NOT_FOUND : !changed ? 0 :
+                 needed ? run_similarity(ctx, db, changed, needed) : CBM_NOT_FOUND;
+    cbm_lsh_mask_free(changed);
+    cbm_lsh_mask_free(needed);
+    return result;
 }

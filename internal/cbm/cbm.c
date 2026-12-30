@@ -615,6 +615,8 @@ typedef struct {
     bool has_nul;
 } CBMStringInput;
 
+#include "header_cache.inc"
+
 static const char *cbm_string_read(void *payload, uint32_t byte, TSPoint point,
                                    uint32_t *bytes_read) {
     (void)point;
@@ -682,7 +684,7 @@ TSTree *cbm_parse_source(TSParser *parser, const char *source, uint32_t source_l
     CBMStringInput input = {source, source_len, source_len > 0 && source[source_len - 1] != '\n',
                             source_len > 0 && memchr(source, '\0', source_len) != NULL};
     TSInput ts_input = {&input, cbm_string_read, TSInputEncodingUTF8, NULL};
-    TSTree *tree = ts_parser_parse_with_options(parser, NULL, ts_input, opts);
+    TSTree *tree = header_parse(parser, ts_input, opts);
     if (tree && input.virtual_newline) {
         TSPoint end = cbm_source_end_point(source, source_len);
         TSInputEdit drop_virtual_newline = {
@@ -793,6 +795,16 @@ static bool cbm_timeout_cb(TSParseState *state) {
 // TSParser is not thread-safe, but can be reused across files on the same thread.
 // We keep one parser per thread, and just switch language as needed.
 // This avoids ~70K ts_parser_new()/ts_parser_delete() cycles on large repos.
+
+static CBM_TLS TSTree **header_tree;
+static CBM_TLS const char *header_source;
+static CBM_TLS int header_length;
+
+void cbm_bind_header_tree(TSTree **slot, const char *source, int length) {
+    header_tree = slot;
+    header_source = source;
+    header_length = length;
+}
 
 static CBM_TLS TSParser *tl_parser = NULL;
 static CBM_TLS CBMLanguage tl_parser_lang = CBM_LANG_COUNT; // invalid sentinel
@@ -4301,7 +4313,7 @@ static uint64_t swift_error_lines(TSTree *tree, const char *source, int source_l
 
 /* The lines a tree reads as errors, as the parse-coverage report counts them:
  * a root that is itself ERROR is the whole file. */
-static uint64_t groovy_error_lines(TSTree *tree, const char *source, int source_len) {
+static uint64_t parse_error_lines(TSTree *tree, const char *source, int source_len) {
     TSNode root = ts_tree_root_node(tree);
     if (strcmp(ts_node_type(root), "ERROR") == 0) {
         return cbm_source_line_count(source, source_len);
@@ -4352,8 +4364,8 @@ static TSTree *groovy_retry_doc_parse(CBMArena *a, TSParser *parser, TSTree *tre
     }
     ts_parser_reset(parser);
     TSTree *retry = cbm_parse_source(parser, view, (uint32_t)source_len, opts);
-    if (retry && groovy_error_lines(retry, view, source_len) <
-                     groovy_error_lines(tree, source, source_len)) {
+    if (retry && parse_error_lines(retry, view, source_len) <
+                     parse_error_lines(tree, source, source_len)) {
         ts_tree_delete(tree);
         return retry;
     }
@@ -5145,6 +5157,53 @@ static void cbm_mark_parse_uncertain(CBMFileResult *result, TSNode root, const c
     cbm_free(CBM_MEM_CLASS_EXTRACT, mark);
 }
 
+/* Qt's generated visibility annotations sit between the class key and
+ * identifier. Mask only complete declaration-position tokens. Tree-sitter
+ * positions and all downstream text lookups still address the raw source. */
+static const char *qt_declaration_view(CBMArena *scratch, const char *src, int len) {
+    char *view = NULL;
+    for (int i = 0; i < len;) {
+        int start = i;
+        while (i < len && src[i] != '\n') i++;
+        int end = i++;
+        while (start < end && (src[start] == ' ' || src[start] == '\t')) start++;
+        if (end - start < 19 || memcmp(src + start, "class Q_", 8)) continue;
+        int pos = start + 8;
+        while (pos < end && ((src[pos] >= 'A' && src[pos] <= 'Z') ||
+               (src[pos] >= '0' && src[pos] <= '9') || src[pos] == '_')) pos++;
+        if (pos - start < 16 || pos + 2 >= end || src[pos] != ' ' || src[pos+1] != 'Q' ||
+            memcmp(src + pos - 7, "_EXPORT", 7)) continue;
+        if (!view) {
+            view = cbm_arena_alloc(scratch, (size_t)len + 1);
+            if (!view) return src;
+            memcpy(view, src, (size_t)len);
+            view[len] = 0;
+        }
+        memset(view + start + 6, ' ', (size_t)(pos - start - 6));
+    }
+    if (!view) return src;
+    for (int i = 0; i < len;) {
+        int start = i;
+        while (i < len && src[i] != '\n') i++;
+        int end = i++;
+        while (start < end && (src[start] == ' ' || src[start] == '\t')) start++;
+        while (end > start && (src[end-1] == ' ' || src[end-1] == '\r')) end--;
+        size_t width = (size_t)(end - start);
+        const char *annotations[] = {"QT_BEGIN_NAMESPACE", "QT_END_NAMESPACE", "Q_OBJECT", "Q_GADGET"};
+        for (size_t k = 0; k < sizeof(annotations)/sizeof(*annotations); k++) {
+            if (strlen(annotations[k]) == width && !memcmp(src+start, annotations[k], width))
+                memset(view+start, ' ', width);
+        }
+        if (width == 10 && !memcmp(src+start, "Q_SIGNALS:", 10))
+            memcpy(view+start, "public   :", 10);
+        if ((width == 15 && !memcmp(src+start, "public Q_SLOTS:", 15)) ||
+            (width == 16 && !memcmp(src+start, "private Q_SLOTS:", 16)) ||
+            (width == 18 && !memcmp(src+start, "protected Q_SLOTS:", 18)))
+            memset(view+end-8, ' ', 7);
+    }
+    return view;
+}
+
 static CBMFileResult *extract_file_ex_body(
     const char *source, int source_len, CBMLanguage language, const char *project,
     const char *rel_path, int64_t timeout_micros, const char **extra_defines,
@@ -5225,7 +5284,7 @@ static CBMFileResult *extract_file_ex_body(
     }
     /* Diagram files have no grammar either: each format is read from the text
      * (diagram.c). */
-    if (language == CBM_LANG_DIAGRAM) {
+    if (language == CBM_LANG_DIAGRAM || language == CBM_LANG_RBUF) {
         result->module_qn = cbm_fqn_module_source_lang(a, project, rel_path, language);
         CBMExtractCtx diagram_ctx = {
             .arena = a,
@@ -5238,7 +5297,8 @@ static CBMFileResult *extract_file_ex_body(
             .rel_path = rel_path,
             .module_qn = result->module_qn,
         };
-        cbm_extract_diagram_file(&diagram_ctx);
+        if (language == CBM_LANG_RBUF) cbm_extract_rbuf(&diagram_ctx);
+        else cbm_extract_diagram_file(&diagram_ctx);
         cbm_index_mark_done(rel_path);
         return result;
     }
@@ -5323,7 +5383,24 @@ static CBMFileResult *extract_file_ex_body(
     bool sql_ranged = language == CBM_LANG_SQL && cbm_sql_values_exclusion_on(rel_path) &&
                       cbm_sql_values_kept_ranges(source, (uint32_t)source_len, &sql_kept) &&
                       ts_parser_set_included_ranges(parser, sql_kept.items, sql_kept.count);
-    TSTree *tree = cbm_parse_source(parser, source, (uint32_t)source_len, opts);
+    TSTree **slot = language == CBM_LANG_CPP && source == header_source &&
+                    source_len == header_length ? header_tree : NULL;
+    cbm_bind_header_tree(NULL, NULL, 0);
+    const char *view = source;
+    if (language == CBM_LANG_CPP && rel_path && !strncmp(rel_path, "@bazel-headers/", 15))
+        view = qt_declaration_view(scratch, source, source_len);
+    TSTree *tree = slot && *slot ? ts_tree_copy(*slot)
+                                 : cbm_parse_source(parser, view, (uint32_t)source_len, opts);
+    if (view != source && tree && (!slot || !*slot) && ts_node_has_error(ts_tree_root_node(tree))) {
+        TSTree *raw = cbm_parse_source(parser, source, (uint32_t)source_len, opts);
+        if (raw && parse_error_lines(tree, view, source_len) >= parse_error_lines(raw, source, source_len)) {
+            ts_tree_delete(tree);
+            tree = raw;
+        } else {
+            ts_tree_delete(raw);
+        }
+    }
+    if (slot && !*slot && tree) *slot = ts_tree_copy(tree);
     tree = swift_retry_conditional_parse(a, parser, tree, language, source, source_len, opts);
     tree = groovy_retry_doc_parse(a, parser, tree, language, source, source_len, opts);
     if (sql_ranged) {
@@ -5596,7 +5673,7 @@ static CBMFileResult *extract_file_ex_body(
                 };
                 TSParseOptions pp_opts = {0};
                 TSTree *pp_tree =
-                    ts_parser_parse_with_options(pp_parser, NULL, pp_ts_input, pp_opts);
+                    header_parse(pp_parser, pp_ts_input, pp_opts);
                 if (pp_tree) {
                     TSNode pp_root = ts_tree_root_node(pp_tree);
 

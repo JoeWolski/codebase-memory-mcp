@@ -175,6 +175,26 @@ typedef struct cbm_sem_corpus cbm_sem_corpus_t;
 /* Create a new corpus from function data. */
 cbm_sem_corpus_t *cbm_sem_corpus_new(void);
 
+/* A changed document invalidates both enrichment passes for its words.
+ * Only their neighbours need the second pass again. */
+typedef struct {
+    cbm_sem_vec_t first, final;
+    int df;
+    uint64_t revision;
+    bool dirty, second, live, changed;
+    /* Persistent positions use document slots. Ordinals are generation-local. */
+    uint64_t *positions;
+    const int *ordinal;
+    int occurrences;
+    bool context_changed;
+} cbm_sem_term_state_t;
+typedef cbm_sem_term_state_t *(*cbm_sem_term_lookup_fn)(void *, const char *);
+/* The caller owns the ID lists and counts until corpus destruction. */
+bool cbm_sem_corpus_bind(cbm_sem_corpus_t *corpus, int **ids, int *counts, int count);
+bool cbm_sem_corpus_bind_term(cbm_sem_corpus_t *corpus, const char *name, int index, int df);
+void cbm_sem_corpus_cache(cbm_sem_corpus_t *c, void *context, cbm_sem_term_lookup_fn lookup);
+bool cbm_sem_corpus_changed(const cbm_sem_corpus_t *c, int index);
+
 /* Register a function's tokens in the corpus (for IDF counting). */
 void cbm_sem_corpus_add_doc(cbm_sem_corpus_t *corpus, const char **tokens, int count);
 

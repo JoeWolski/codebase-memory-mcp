@@ -31,6 +31,7 @@
 #include "foundation/constants.h"
 #include "pipeline/pass_lsp_cross.h" /* CBMTsBarrelStore */
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/model_cache.h"
 
 #include <stdint.h> /* intptr_t — SQLITE_TRANSIENT wrapper */
 #include <stdio.h>
@@ -483,6 +484,23 @@ static int delta_delete_nodes(sqlite3 *db, const char *sql, const char *project,
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     return rc == SQLITE_DONE ? sqlite3_changes(db) : CBM_NOT_FOUND;
+}
+
+/* Remove empty ancestors bottom-up after a release disappears. The staging
+ * store cascades edge deletions, so each round exposes the next level. */
+int cbm_delta_prune_release_folders(cbm_store_t *store, const char *project) {
+    sqlite3 *db = cbm_store_get_db(store);
+    static const char sql[] =
+        "DELETE FROM nodes WHERE project=?1 AND label=?2"
+        " AND (file_path='@bazel-headers' OR file_path GLOB '@bazel-headers/*')"
+        " AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.source_id=nodes.id"
+        " AND e.type IN ('CONTAINS_FILE','CONTAINS_FOLDER'))";
+    if (!db) return CBM_NOT_FOUND;
+    int removed;
+    do {
+        removed = delta_delete_nodes(db, sql, project, "Folder", NULL, 0);
+    } while (removed > 0);
+    return removed;
 }
 
 int cbm_delta_drop_edgeless(cbm_store_t *store, const char *project, const char *label) {
@@ -953,12 +971,14 @@ typedef struct {
     const char *project;
     int written;
     bool failed;
-} delta_flow_write_t;
+    bool model;
+} delta_edge_write_t;
 
-static void delta_write_flow(const cbm_gbuf_edge_t *edge, void *userdata) {
-    delta_flow_write_t *w = (delta_flow_write_t *)userdata;
+static void delta_write_derived_edge(const cbm_gbuf_edge_t *edge, void *userdata) {
+    delta_edge_write_t *w = (delta_edge_write_t *)userdata;
     if (w->failed || !edge->type ||
-        (strcmp(edge->type, "DATA_FLOWS") != 0 && strcmp(edge->type, "TESTS") != 0)) {
+        (w->model ? (strcmp(edge->type, "SIMILAR_TO") && strcmp(edge->type, "SEMANTICALLY_RELATED"))
+                  : (strcmp(edge->type, "DATA_FLOWS") && strcmp(edge->type, "TESTS")))) {
         return;
     }
     sqlite3_reset(w->stmt);
@@ -981,7 +1001,7 @@ static int delta_flows_write(cbm_store_t *store, const char *project, const cbm_
     if (cbm_store_begin(store) != CBM_STORE_OK) {
         return CBM_NOT_FOUND;
     }
-    delta_flow_write_t w = {.project = project};
+    delta_edge_write_t w = {.project = project};
     if (sqlite3_prepare_v2(db,
                            "INSERT OR IGNORE INTO edges (project, source_id, target_id, type,"
                            " properties) VALUES (?1, ?2, ?3, ?5, ?4)",
@@ -989,7 +1009,7 @@ static int delta_flows_write(cbm_store_t *store, const char *project, const cbm_
         cbm_store_rollback(store);
         return CBM_NOT_FOUND;
     }
-    cbm_gbuf_foreach_edge(gb, delta_write_flow, &w);
+    cbm_gbuf_foreach_edge(gb, delta_write_derived_edge, &w);
     sqlite3_finalize(w.stmt);
     if (w.failed) {
         cbm_store_rollback(store);
@@ -1319,10 +1339,31 @@ static void delta_holds_row(sqlite3_stmt *st, void *ud) {
 }
 
 int cbm_delta_image_holds_any(cbm_store_t *store, const char *project, const char *const *paths,
-                              int path_count) {
+                              int path_count, const cbm_file_info_t *inventory, int file_count) {
     delta_holds_t h = {paths, path_count, false};
     if (path_count <= 0) {
         return 0;
+    }
+    /* A one-source repair cannot remove or reclassify a Dockerfile.
+     * pass_docker writes image_files only on those Modules. Seek by path
+     * rather than faulting in properties from every Module in the index.
+     * A general closure may remove a Dockerfile, so keep its original scan. */
+    if (inventory) {
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(cbm_store_get_db(store),
+            "SELECT properties FROM nodes WHERE project=?1 AND file_path=?2 AND label='Module'",
+            -1, &stmt, NULL) != SQLITE_OK) return CBM_NOT_FOUND;
+        int rc = sqlite3_bind_text(stmt, 1, project, -1, SQLITE_STATIC);
+        for (int i = 0; rc == SQLITE_OK && !h.hit && i < file_count; i++) {
+            if (inventory[i].language != CBM_LANG_DOCKERFILE) continue;
+            rc = sqlite3_bind_text(stmt, 2, inventory[i].rel_path, -1, SQLITE_STATIC);
+            if (rc != SQLITE_OK) break;
+            while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) delta_holds_row(stmt, &h);
+            if (rc != SQLITE_DONE) break;
+            rc = sqlite3_reset(stmt);
+        }
+        sqlite3_finalize(stmt);
+        return rc != SQLITE_OK ? CBM_NOT_FOUND : h.hit ? SKIP_ONE : 0;
     }
     if (delta_each_row(store, project,
                        "SELECT properties FROM nodes WHERE project = ?1 AND label = 'Module'"
@@ -1497,8 +1538,29 @@ static char *delta_vb6_member_props(const char *props, const char *kind) {
 }
 
 int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf) {
+    return cbm_delta_preseed_scoped(store, project, gbuf, CBM_DELTA_RUNTIME, false);
+}
+
+/* The projection tests ASCII property names for presence only. SQLite
+ * instr counts UTF-8 characters to report a position on every probe. Use
+ * byte search for these boolean checks on serialized JSON instead. */
+static void delta_has_key(sqlite3_context *ctx, int argc, sqlite3_value **args) {
+    (void)argc;
+    const char *json = (const char *)sqlite3_value_text(args[0]);
+    const char *key = (const char *)sqlite3_value_text(args[1]);
+    if ((!json && sqlite3_value_type(args[0]) != SQLITE_NULL) || !key) {
+        sqlite3_result_error_nomem(ctx);
+        return;
+    }
+    sqlite3_result_int(ctx, json && strstr(json, key) != NULL);
+}
+
+int64_t cbm_delta_preseed_scoped(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf,
+                                  cbm_delta_scope_t scope, bool additions) {
     sqlite3 *db = cbm_store_get_db(store);
-    if (!db) {
+    if (!db || (scope == CBM_DELTA_RUNTIME &&
+                sqlite3_create_function(db, "delta_has_key", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
+                                        NULL, delta_has_key, NULL, NULL) != SQLITE_OK)) {
         return -1;
     }
     int64_t max_id = 0;
@@ -1514,6 +1576,13 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             max_id = sqlite3_column_int64(stmt, 0);
         }
         sqlite3_finalize(stmt);
+    }
+
+    /* Existing isolated files retain their inbound tree edges through
+     * the snapshot. Only new files need folder and target proxies. */
+    if (scope == CBM_DELTA_STRUCTURE && !additions) {
+        cbm_gbuf_set_next_id(gbuf, max_id + 1);
+        return max_id;
     }
 
     /* Proxy only what resolution can reach by NAME or QN: the registry
@@ -1581,69 +1650,93 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(
             db,
+            scope == CBM_DELTA_ROOT_FILE ?
+            "SELECT id,label,name,qualified_name,file_path,properties,start_line,end_line,"
+            "NULL,NULL,0,0,NULL,NULL FROM nodes WHERE project=?1 AND label IN ('Project','Branch')"
+            " UNION ALL SELECT id,label,name,qualified_name,file_path,properties,start_line,end_line,"
+            "NULL,NULL,0,0,NULL,NULL FROM nodes WHERE project=?1 AND label='BazelTarget'"
+            " AND file_path IN ('BUILD','BUILD.bazel') ORDER BY id" :
+            additions && scope != CBM_DELTA_RUNTIME ?
+            "SELECT id,label,name,qualified_name,file_path,properties,start_line,end_line,"
+            "NULL,NULL,0,0,NULL,NULL FROM nodes WHERE project=?1 AND"
+            " label IN ('Project','Branch','Folder','BazelTarget')"
+            /* Keep the two label lookups indexable. The second branch is
+             * disabled entirely for a standalone runtime source. */
+            " UNION ALL SELECT id,label,name,qualified_name,file_path,properties,start_line,end_line,"
+            "NULL,NULL,0,0,NULL,NULL FROM nodes WHERE project=?1 AND ?2 AND file_path GLOB '*.rbuf'"
+            " AND label IN ('RbufField','RbufEnum','RbufInclude','RbufValue','RbufSchema','File')"
+            " ORDER BY id" :
+            scope == CBM_DELTA_SCHEMAS ?
+            "SELECT id,label,name,qualified_name,file_path,properties,start_line,end_line,"
+            "NULL,NULL,0,0,NULL,NULL FROM nodes WHERE project=?1 AND"
+            " label IN ('RbufField','RbufEnum','RbufInclude','RbufValue','RbufSchema','File')"
+            " AND file_path GLOB '*.rbuf' ORDER BY id" :
             "SELECT id, label, name, qualified_name, file_path,"
-            " CASE WHEN label IN ('Module','Variable')"
-            " AND instr(properties, '\"http_client\"') > 0"
+            " CASE WHEN label IN ('BazelTarget','RbufField','RbufValue') THEN properties"
+            " WHEN label IN ('Module','Variable')"
+            " AND delta_has_key(properties, '\"http_client\"') > 0"
             " THEN json_object('http_client', json_extract(properties, '$.http_client'),"
             " 'http_base_url', json_extract(properties, '$.http_base_url'))"
-            " WHEN instr(properties, '\"param_default_mask\"') > 0"
+            " WHEN delta_has_key(properties, '\"param_default_mask\"') > 0"
             " THEN json_object('param_default_mask', json_extract(properties, "
             "'$.param_default_mask'),"
             " 'selector_param_count', json_extract(properties, '$.selector_param_count'),"
             " 'call_selector', json_extract(properties, '$.call_selector'),"
             " 'return_type', json_extract(properties, '$.return_type'))"
-            " WHEN instr(properties, '\"swift_type_path\"') > 0"
-            " OR instr(properties, '\"swift_extension\"') > 0"
+            " WHEN delta_has_key(properties, '\"swift_type_path\"') > 0"
+            " OR delta_has_key(properties, '\"swift_extension\"') > 0"
             " THEN json_object('base_classes', json_extract(properties, '$.base_classes'),"
             " 'swift_type_path', json_extract(properties, '$.swift_type_path'),"
             " 'swift_extension', json_extract(properties, '$.swift_extension'),"
             " 'swift_imports', json_extract(properties, '$.swift_imports'))"
-            " WHEN instr(properties, '\"extension_recv\"') > 0"
+            " WHEN delta_has_key(properties, '\"extension_recv\"') > 0"
             " THEN json_object('extension', json_extract(properties, '$.extension'),"
             " 'extension_recv', json_extract(properties, '$.extension_recv'))"
-            " WHEN instr(properties, '\"" CBM_PROP_GRPC_SERVICE "\"') > 0"
+            " WHEN delta_has_key(properties, '\"" CBM_PROP_GRPC_SERVICE "\"') > 0"
             " THEN json_object('" CBM_PROP_GRPC_SERVICE "',"
             " json_extract(properties, '$." CBM_PROP_GRPC_SERVICE "'),"
             " 'base_classes', json_extract(properties, '$.base_classes'))"
-            " WHEN instr(properties, '\"" CBM_PROP_GRPC_SERVES "\"') > 0"
+            " WHEN delta_has_key(properties, '\"" CBM_PROP_GRPC_SERVES "\"') > 0"
             " THEN json_object('" CBM_PROP_GRPC_SERVES "',"
             " json_extract(properties, '$." CBM_PROP_GRPC_SERVES "'))"
-            " WHEN instr(properties, '\"base_classes\"') > 0"
+            " WHEN delta_has_key(properties, '\"base_classes\"') > 0"
             " THEN json_object('base_classes', json_extract(properties, '$.base_classes'))"
             " WHEN label IN ('Field','Variable','Property') AND file_path LIKE '%.vb'"
-            " AND instr(properties, '\"return_type\"') > 0"
+            " AND delta_has_key(properties, '\"return_type\"') > 0"
             " THEN json_object('return_type', json_extract(properties, '$.return_type'),"
             " 'vb_module', json_extract(properties, '$.vb_module'))"
             " WHEN label = 'Field' AND file_path LIKE '%.go'"
-            " AND (instr(properties, '\"return_type\":\"http.Handler') > 0"
-            " OR instr(properties, 'http.ResponseWriter') > 0)"
+            " AND (delta_has_key(properties, '\"return_type\":\"http.Handler') > 0"
+            " OR delta_has_key(properties, 'http.ResponseWriter') > 0)"
             " THEN json_object('return_type', json_extract(properties, '$.return_type')) END,"
             " start_line, end_line,"
             " CASE WHEN label IN ('Method','Variable')"
-            " AND instr(properties, '\"parent_class\"') > 0"
+            " AND delta_has_key(properties, '\"parent_class\"') > 0"
             " THEN json_extract(properties, '$.parent_class') END,"
             " CASE WHEN label = 'Method'"
-            " AND instr(properties, '\"" CBM_PROP_GENERATED "\"') > 0"
+            " AND delta_has_key(properties, '\"" CBM_PROP_GENERATED "\"') > 0"
             " THEN json_extract(properties, '$." CBM_PROP_GENERATED "') END,"
-            " instr(properties, '\"is_test\":true') > 0,"
-            " instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"') > 0,"
-            " CASE WHEN instr(properties, '\"" CBM_PROP_VB6_MEMBER "\"') > 0"
+            " delta_has_key(properties, '\"is_test\":true') > 0,"
+            " delta_has_key(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"') > 0,"
+            " CASE WHEN delta_has_key(properties, '\"" CBM_PROP_VB6_MEMBER "\"') > 0"
             " THEN json_extract(properties, '$." CBM_PROP_VB6_MEMBER "') END,"
-            " CASE WHEN instr(properties, '\"" CBM_PROP_PARSE_UNCERTAIN "\"') > 0"
-            " THEN CASE WHEN instr(properties, '\"" CBM_PROP_BASES_UNREAD "\"') > 0"
+            " CASE WHEN delta_has_key(properties, '\"" CBM_PROP_PARSE_UNCERTAIN "\"') > 0"
+            " THEN CASE WHEN delta_has_key(properties, '\"" CBM_PROP_BASES_UNREAD "\"') > 0"
             " THEN '\"" CBM_PROP_PARSE_UNCERTAIN "\":\"true\",\"" CBM_PROP_BASES_UNREAD
             "\":\"true\"'"
             " ELSE '\"" CBM_PROP_PARSE_UNCERTAIN "\":\"true\"' END"
-            " WHEN instr(properties, '\"" CBM_PROP_BASES_UNREAD "\"') > 0"
+            " WHEN delta_has_key(properties, '\"" CBM_PROP_BASES_UNREAD "\"') > 0"
             " THEN '\"" CBM_PROP_BASES_UNREAD "\":\"true\"' END"
             " FROM nodes"
             " WHERE project = ?1 AND label NOT IN"
-            " ('Macro','Comment','Section','Branch','Commit','Tag')"
+            " ('Macro','Comment','Section','Commit','Tag') AND (?2 OR label!='Branch')"
             " ORDER BY id",
             CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
         return -1;
     }
     sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    if (scope == CBM_DELTA_RUNTIME) sqlite3_bind_int(stmt, 2, additions);
+    else if (additions && scope != CBM_DELTA_ROOT_FILE) sqlite3_bind_int(stmt, 2, scope == CBM_DELTA_SCHEMAS);
     int step_rc;
     int64_t seeded = 0;
     while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
@@ -2386,4 +2479,370 @@ int cbm_delta_patch(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf, i
     snprintf(remap_buf, sizeof(remap_buf), "%lld", (long long)ctx.remapped);
     cbm_log_info("delta.patch", "nodes", nodes_buf, "edges", edges_buf, "remapped", remap_buf);
     return 0;
+}
+
+/* The semantic model uses corpus-wide document frequencies, both directions
+ * of CALLS and canonical function order. Resolution proxies omit these data.
+ * Evaluate against the patched transaction, before publishing its generation. */
+/* Projection rows are immutable once inserted. Store the strings with the
+ * row, so no worker-owned SQLite or graph-buffer pointers survive a fork. */
+static cbm_gbuf_node_t *projection_row(cbm_model_cache_t *cache, sqlite3_stmt *st) {
+    const char *s[5];
+    size_t bytes = sizeof(cbm_gbuf_node_t);
+    for (int i = 0; i < 5; i++) {
+        if (i == 4) {
+            cbm_model_doc_t *doc = cbm_ht_get(cache->docs,s[2]);
+            if (doc && !doc->dirty) {
+                s[i] = "{}";
+                bytes += 3;
+                continue;
+            }
+        }
+        s[i] = (const char *)sqlite3_column_text(st, i < 4 ? i+1 : 7);
+        if (!s[i]) s[i] = i == 4 ? "{}" : "";
+        bytes += strlen(s[i])+1;
+    }
+    cbm_gbuf_node_t *n = cbm_model_alloc(cache, bytes);
+    if (!n) return NULL;
+    n->id = sqlite3_column_int64(st, 0);
+    n->start_line = sqlite3_column_int(st, 5);
+    n->end_line = sqlite3_column_int(st, 6);
+    char *dst = (char *)(n+1);
+    char **fields[] = {&n->label,&n->name,&n->qualified_name,&n->file_path,&n->properties_json};
+    for (int i = 0; i < 5; i++) {
+        size_t len = strlen(s[i])+1;
+        *fields[i] = dst;
+        memcpy(dst, s[i], len);
+        dst += len;
+    }
+    return n;
+}
+
+static int projection_qn(const void *a, const void *b) {
+    const cbm_gbuf_node_t *x = *(const cbm_gbuf_node_t *const *)a;
+    const cbm_gbuf_node_t *y = *(const cbm_gbuf_node_t *const *)b;
+    return strcmp(x->qualified_name, y->qualified_name);
+}
+
+/* Merge only the incoming rows. Previous functions keep their canonical
+ * order, even if SQLite has reassigned IDs to the changed files. */
+static bool projection_merge(cbm_gbuf_t *gb, cbm_gbuf_node_t **added, int count,
+                             CBMHashTable *paths, bool patch) {
+    cbm_model_cache_t *c = cbm_gbuf_model(gb);
+    cbm_projection_t *v = &c->projection;
+    int kept = 0, j = 0;
+    for (int i = 0; patch && i < v->count; i++) {
+        cbm_gbuf_node_t *n = v->rows[i];
+        while (j < count && added[j]->id < n->id) j++;
+        if ((j < count && added[j]->id == n->id) || cbm_ht_has(paths, n->file_path)) continue;
+        v->rows[kept++] = n;
+    }
+    int total = kept+count;
+    if (total > v->capacity) {
+        int capacity = total+total/8+16;
+        cbm_gbuf_node_t **rows = cbm_model_alloc(c, (size_t)capacity*sizeof(*rows));
+        if (!rows) return false;
+        if (kept) memcpy(rows, v->rows, (size_t)kept*sizeof(*rows));
+        cbm_model_drop(v->rows);
+        v->rows = rows;
+        v->capacity = capacity;
+    }
+    for (int i = total, k = kept, a = count; i > 0; )
+        v->rows[--i] = !a || (k && v->rows[k-1]->id > added[a-1]->id)
+                         ? v->rows[--k] : added[--a];
+    v->count = total;
+    for (int i = 0; i < total; i++) cbm_gbuf_borrow_model_node(gb, v->rows[i]);
+    kept = 0;
+    for (int i = 0; patch && i < v->num_functions; i++) {
+        const cbm_gbuf_node_t *n = v->functions[i];
+        if (cbm_gbuf_find_by_id(gb, n->id) == n) v->functions[kept++] = n;
+    }
+    int fresh = 0;
+    for (int i = 0; i < count; i++) {
+        cbm_gbuf_node_t *n = added[i];
+        if (!n->typed_only && (!strcmp(n->label,"Function") || !strcmp(n->label,"Method")))
+            added[fresh++] = n;
+    }
+    if (fresh > 1) qsort(added, fresh, sizeof(*added), projection_qn);
+    total = fresh+kept;
+    if (total > v->function_capacity) {
+        int capacity = total+total/8+16;
+        const cbm_gbuf_node_t **rows = cbm_model_alloc(c, (size_t)capacity*sizeof(*rows));
+        if (!rows) return false;
+        if (kept) memcpy(rows, v->functions, (size_t)kept*sizeof(*rows));
+        cbm_model_drop(v->functions);
+        v->functions = rows;
+        v->function_capacity = capacity;
+    }
+    for (int i = total, k = kept, a = fresh; i > 0; )
+        v->functions[--i] = !a || (k && strcmp(v->functions[k-1]->qualified_name,
+                                               added[a-1]->qualified_name) > 0)
+                              ? v->functions[--k] : added[--a];
+    v->num_functions = total;
+    cbm_log_info("semantic.projection", "mode", patch ? "merge" : "load");
+    return true;
+}
+
+static bool delta_model_exec(sqlite3 *db, const char *project, const char *sql);
+
+static void free_projection_path(const char *key, void *value, void *ctx) {
+    (void)key;
+    (void)ctx;
+    free(value);
+}
+
+static void projection_paths_free(CBMHashTable *paths) {
+    if (paths) cbm_ht_foreach(paths, free_projection_path, NULL);
+    cbm_ht_free(paths);
+}
+
+static bool delta_model_read(sqlite3 *db, const char *project, cbm_gbuf_t *gb, bool docs) {
+    sqlite3_stmt *st = NULL;
+    cbm_model_cache_t *cache = cbm_gbuf_model(gb);
+    bool cached = cache->loaded;
+    bool patch = cache->hit && cache->projection.docs == docs && cache->projection.rows;
+    cache->projection.docs = docs;
+    const char *source = cached ?
+        "SELECT src,dst,'CALLS' FROM model_calls" :
+        "SELECT source_id,target_id,type FROM edges WHERE project=?1 AND type='CALLS'";
+    char nodes[2048];
+    snprintf(nodes, sizeof(nodes),
+        "WITH calls(src,dst,kind) AS (%s)"
+        " SELECT id,label,name,qualified_name,file_path,start_line,end_line,properties"
+        " FROM nodes WHERE project=?1 AND (label IN ('Function','Method') OR"
+        " (?2 AND label IN ('File','Folder','Section','Diagram','Class','Struct','Interface','Enum',"
+        " 'Type','Trait','Field','Variable','Constant','Macro')) OR id IN"
+        " (SELECT src FROM calls) OR id IN (SELECT dst FROM calls)) ORDER BY id", source);
+    CBMHashTable *paths = NULL;
+    if (patch) {
+        const char *changed = "SELECT path FROM model_paths UNION SELECT path FROM model_pending WHERE project=?1";
+        if (sqlite3_prepare_v2(db, changed, -1, &st, NULL) != SQLITE_OK) return false;
+        paths = cbm_ht_create(64);
+        int step = sqlite3_bind_text(st, 1, project, -1, SQLITE_STATIC);
+        if (paths && step == SQLITE_OK) {
+            while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+                const char *path = (const char *)sqlite3_column_text(st, 0);
+                char *copy = path ? malloc(strlen(path)+1) : NULL;
+                if (!copy) break;
+                strcpy(copy, path);
+                cbm_ht_set(paths, copy, copy);
+            }
+        }
+        sqlite3_finalize(st);
+        if (step != SQLITE_DONE) { projection_paths_free(paths); return false; }
+        snprintf(nodes, sizeof(nodes),
+            "WITH calls(src,dst,kind) AS (%s), changed AS (SELECT path FROM model_paths"
+            " UNION SELECT path FROM model_pending WHERE project=?1)"
+            " SELECT id,label,name,qualified_name,file_path,start_line,end_line,properties FROM nodes"
+            " WHERE project=?1 AND id IN (SELECT n.id FROM changed p CROSS JOIN nodes n INDEXED BY idx_nodes_file"
+            " ON n.project=?1 AND n.file_path=p.path UNION SELECT src FROM calls UNION SELECT dst FROM calls"
+            " UNION SELECT n.id FROM model_dirty d CROSS JOIN nodes n ON n.project=?1 AND n.qualified_name=d.qn)"
+            " AND (label IN ('Function','Method') OR (?2 AND label IN ('File','Folder','Section','Diagram',"
+            " 'Class','Struct','Interface','Enum','Type','Trait','Field','Variable','Constant','Macro'))"
+            " OR id IN (SELECT src FROM calls) OR id IN (SELECT dst FROM calls)) ORDER BY id", source);
+    }
+    if (sqlite3_prepare_v2(db, nodes, -1, &st, NULL) != SQLITE_OK) { projection_paths_free(paths); return false; }
+    int count = 0, cap = 0;
+    cbm_gbuf_node_t **added = NULL;
+    int rc = SQLITE_ERROR;
+    if (sqlite3_bind_text(st, 1, project, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_int(st, 2, docs) == SQLITE_OK) {
+        while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+            int64_t id = sqlite3_column_int64(st, 0);
+            if (cache->resident) {
+                if (count == cap) {
+                    cap = cap ? cap*2 : 64;
+                    cbm_gbuf_node_t **grow = realloc(added, (size_t)cap*sizeof(*added));
+                    if (!grow) break;
+                    added = grow;
+                }
+                if (!(added[count] = projection_row(cache, st))) break;
+                count++;
+                continue;
+            }
+            cbm_gbuf_set_next_id(gb, id);
+            const char *qn = (const char *)sqlite3_column_text(st, 3);
+            cbm_model_doc_t *doc = cached && qn ? cbm_ht_get(cbm_gbuf_model(gb)->docs, qn) : NULL;
+            /* Only ordinary functions with cached features can omit their
+             * JSON. Typed-only nodes still require their visibility flag. */
+            const char *props = doc && !doc->dirty ? "{}" : (const char *)sqlite3_column_text(st, 7);
+            if (cbm_gbuf_upsert_node(gb, (const char *)sqlite3_column_text(st, 1),
+                (const char *)sqlite3_column_text(st, 2), (const char *)sqlite3_column_text(st, 3),
+                (const char *)sqlite3_column_text(st, 4), sqlite3_column_int(st, 5),
+                sqlite3_column_int(st, 6), props) != id) break;
+        }
+    }
+    sqlite3_finalize(st);
+    bool ready = rc == SQLITE_DONE &&
+        (!cache->resident || projection_merge(gb, added, count, paths, patch));
+    free(added);
+    projection_paths_free(paths);
+    if (!ready || !delta_model_exec(db, project, "DELETE FROM model_pending WHERE project=?1")) return false;
+    char edges[1024];
+    snprintf(edges, sizeof(edges),
+        "%s UNION ALL SELECT e.source_id,e.target_id,e.type FROM nodes n"
+        " CROSS JOIN edges e INDEXED BY idx_edges_source ON e.source_id=n.id"
+        " WHERE ?2 AND n.project=?1 AND n.label='Section' AND e.type IN ('MENTIONS','DEFINES')",
+        source);
+    if (sqlite3_prepare_v2(db, edges, -1, &st, NULL) != SQLITE_OK) return false;
+    rc = SQLITE_ERROR;
+    if (sqlite3_bind_text(st, 1, project, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_int(st, 2, docs) == SQLITE_OK) {
+        while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+            int64_t src = sqlite3_column_int64(st, 0), dst = sqlite3_column_int64(st, 1);
+            if (!cbm_gbuf_insert_edge(gb, src, dst, (const char *)sqlite3_column_text(st, 2), "{}"))
+                break;
+        }
+    }
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+static bool delta_model_exec(sqlite3 *db, const char *project, const char *sql) {
+    sqlite3_stmt *st = NULL;
+    bool ok = sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK &&
+              sqlite3_bind_text(st, 1, project, -1, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok;
+}
+
+/* Keep a transaction-local record of the model inputs that can disappear
+ * during purge. Compare by qualified name, since a replacement may receive
+ * a different row id. Derived scores never participate in tokenization. */
+int cbm_delta_model_snapshot(cbm_store_t *store, const char *project, const char **paths, int count) {
+    sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *st = NULL;
+    bool ok = sqlite3_exec(db, "CREATE TEMP TABLE model_paths(project TEXT,path TEXT PRIMARY KEY)",
+                           NULL, NULL, NULL) == SQLITE_OK &&
+              sqlite3_prepare_v2(db, "INSERT INTO model_paths VALUES(?1,?2)", -1, &st, NULL) == SQLITE_OK &&
+              sqlite3_bind_text(st, 1, project, -1, SQLITE_STATIC) == SQLITE_OK;
+    for (int i = 0; ok && i < count; i++) {
+        ok = sqlite3_bind_text(st, 2, paths[i], -1, SQLITE_STATIC) == SQLITE_OK &&
+             sqlite3_step(st) == SQLITE_DONE && sqlite3_reset(st) == SQLITE_OK;
+    }
+    sqlite3_finalize(st);
+    static const char snapshot[] =
+        "CREATE TEMP VIEW model_nodes AS SELECT n.* FROM model_paths p CROSS JOIN nodes n INDEXED BY idx_nodes_file"
+        " ON n.project=p.project AND n.file_path=p.path;"
+        "CREATE TEMP VIEW model_inputs AS SELECT qualified_name,label,name,file_path,start_line,end_line,"
+        " json_remove(properties,'$.importance','$.transitive_loop_depth','$.recursive') props"
+        " FROM model_nodes"
+        " UNION ALL SELECT n.qualified_name,e.type,t.qualified_name,NULL,NULL,NULL,NULL"
+        " FROM model_nodes n CROSS JOIN edges e INDEXED BY idx_edges_source ON e.source_id=n.id"
+        " JOIN nodes t ON t.id=e.target_id WHERE e.type IN ('CALLS','MENTIONS') OR (n.label='Section' AND e.type='DEFINES')"
+        " UNION ALL SELECT n.qualified_name,e.type,s.qualified_name,'incoming',NULL,NULL,NULL"
+        " FROM model_nodes n CROSS JOIN edges e INDEXED BY idx_edges_target ON e.target_id=n.id"
+        " JOIN nodes s ON s.id=e.source_id WHERE e.type IN ('CALLS','MENTIONS') OR (s.label='Section' AND e.type='DEFINES');"
+        "CREATE TEMP TABLE old_props AS SELECT qualified_name,properties FROM model_nodes WHERE label IN ('Function','Method');"
+        "CREATE TEMP TABLE old_inputs AS SELECT * FROM model_inputs;"
+        "CREATE TEMP TABLE old_vectors AS SELECT n.id,n.qualified_name,v.vector"
+        " FROM model_nodes n CROSS JOIN node_vectors v ON v.node_id=n.id;"
+        "CREATE TEMP TABLE old_pairs AS SELECT e.id,a.qualified_name src,b.qualified_name dst,"
+        " e.type,e.properties FROM (SELECT e.id FROM model_nodes n CROSS JOIN edges e INDEXED BY idx_edges_source"
+        " ON e.source_id=n.id WHERE e.type IN ('SEMANTICALLY_RELATED','SIMILAR_TO')"
+        " UNION SELECT e.id FROM model_nodes n CROSS JOIN edges e INDEXED BY idx_edges_target"
+        " ON e.target_id=n.id WHERE e.type IN ('SEMANTICALLY_RELATED','SIMILAR_TO')) ids"
+        " CROSS JOIN edges e ON e.id=ids.id"
+        " JOIN nodes a ON a.id=e.source_id JOIN nodes b ON b.id=e.target_id"
+        " WHERE e.type IN ('SEMANTICALLY_RELATED','SIMILAR_TO');";
+    return ok && sqlite3_exec(db, snapshot, NULL, NULL, NULL) == SQLITE_OK ? 0 : CBM_NOT_FOUND;
+}
+
+int cbm_delta_model_reuse(cbm_store_t *store, const char *project) {
+    sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *st = NULL;
+    const char *sql =
+        "SELECT NOT EXISTS(SELECT * FROM old_inputs EXCEPT SELECT * FROM model_inputs)"
+        " AND NOT EXISTS(SELECT * FROM model_inputs EXCEPT SELECT * FROM old_inputs),"
+        " EXISTS(SELECT 1 FROM old_inputs WHERE label='CALLS')";
+    int result = -1;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW)
+        result = !sqlite3_column_int(st, 0) ? 0 :
+                 sqlite3_column_int(st, 1) ? CBM_REUSE_CALL_COMPONENT : CBM_REUSE_MODEL;
+    sqlite3_finalize(st);
+    /* Without a call component the local scorer can populate the new rows
+     * directly, without writing their previous properties back first. */
+    if (result != CBM_REUSE_CALL_COMPONENT) return result;
+    /* Unchanged calls, ordering and loop inputs imply identical transitive
+     * scores. Importance is refreshed separately, including USAGE and TESTS. */
+    if (!delta_model_exec(db, project,
+            "WITH restored AS MATERIALIZED (SELECT n.id,p.properties FROM old_props p"
+            " CROSS JOIN nodes n ON n.project=?1 AND n.qualified_name=p.qualified_name)"
+            " UPDATE nodes SET properties=r.properties FROM restored r"
+            " WHERE nodes.id IN (SELECT id FROM restored) AND nodes.id=r.id"))
+        return CBM_NOT_FOUND;
+    return result;
+}
+
+int cbm_delta_refresh_model(cbm_store_t *store, cbm_pipeline_ctx_t *ctx, bool same) {
+    const char *project = ctx->project_name;
+    sqlite3 *db = cbm_store_get_db(store);
+    bool docs = cbm_pipeline_doc_candidates_enabled(ctx->pipeline);
+    bool pairs = ctx->mode <= CBM_MODE_MODERATE;
+    if (!docs && !pairs) return 0;
+    /* A semantic no-op may still renumber nodes. Journal these paths in
+     * the same transaction until a model repair consumes the new IDs. */
+    if (sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS model_pending(project TEXT,path TEXT,"
+                         "PRIMARY KEY(project,path)) WITHOUT ROWID", NULL,NULL,NULL) != SQLITE_OK)
+        return CBM_NOT_FOUND;
+    if (same) {
+        if (!delta_model_exec(db, project, "INSERT OR IGNORE INTO model_pending SELECT ?1,path FROM model_paths"))
+            return CBM_NOT_FOUND;
+        if (sqlite3_exec(db, "DELETE FROM node_vectors WHERE node_id IN (SELECT id FROM old_vectors)",
+                         NULL, NULL, NULL) != SQLITE_OK ||
+            !delta_model_exec(db, project,
+                "INSERT INTO node_vectors(project,node_id,vector)"
+                " SELECT ?1,n.id,v.vector FROM old_vectors v CROSS JOIN nodes n"
+                " ON n.project=?1 AND n.qualified_name=v.qualified_name") ||
+            !delta_model_exec(db, project,
+                "INSERT INTO edges(project,source_id,target_id,type,properties)"
+                " SELECT ?1,a.id,b.id,e.type,e.properties FROM old_pairs e"
+                " CROSS JOIN nodes a ON a.project=?1 AND a.qualified_name=e.src"
+                " CROSS JOIN nodes b ON b.project=?1 AND b.qualified_name=e.dst")) return CBM_NOT_FOUND;
+        cbm_log_info("delta.semantic_model", "status", "reused");
+        return 0;
+    }
+    cbm_gbuf_t *gb = cbm_gbuf_new(project, ctx->repo_path);
+    if (!gb) return CBM_NOT_FOUND;
+    cbm_pipeline_ctx_t model = {.pipeline=ctx->pipeline, .mode=ctx->mode, .project_name=project,
+                                .repo_path=ctx->repo_path, .gbuf=gb, .cancelled=ctx->cancelled};
+    bool ok = cbm_model_load(store, gb, project) && delta_model_read(db, project, gb, docs) && !cbm_pipeline_check_cancel(ctx);
+    if (ok && pairs) ok = cbm_pipeline_repair_similarity(&model, store) >= 0;
+    if (ok) ok = cbm_pipeline_pass_semantic_edges(&model) >= 0 && !cbm_pipeline_check_cancel(ctx);
+    if (ok && pairs) {
+        delta_edge_write_t w = {.project=project, .model=true};
+        /* Compare the computed set with the persisted one. A corpus change
+         * can change pairs far from the patch, but most rows usually agree. */
+        ok = sqlite3_exec(db,
+            "CREATE TEMP TABLE model_pairs(project TEXT,src INTEGER,dst INTEGER,type TEXT,props TEXT,"
+            " PRIMARY KEY(src,dst,type))"
+            " WITHOUT ROWID", NULL, NULL, NULL) == SQLITE_OK &&
+            sqlite3_prepare_v2(db, "INSERT INTO model_pairs VALUES(?1,?2,?3,?5,?4)",
+                               -1, &w.stmt, NULL) == SQLITE_OK;
+        if (ok) cbm_gbuf_foreach_edge(gb, delta_write_derived_edge, &w);
+        sqlite3_finalize(w.stmt);
+        ok = ok && !w.failed && delta_model_exec(db, project,
+            "DELETE FROM edges WHERE project=?1 AND type IN ('SIMILAR_TO','SEMANTICALLY_RELATED')"
+            " AND (type='SEMANTICALLY_RELATED' OR source_id IN (SELECT id FROM similarity_sources))"
+            " AND NOT EXISTS(SELECT 1 FROM model_pairs p WHERE p.src=edges.source_id"
+            " AND p.dst=edges.target_id AND p.type=edges.type AND p.props IS edges.properties)") &&
+            delta_model_exec(db, project,
+            "INSERT INTO edges(project,source_id,target_id,type,properties)"
+            " SELECT ?1,src,dst,type,props FROM model_pairs p WHERE NOT EXISTS"
+            " (SELECT 1 FROM edges e WHERE e.source_id=p.src AND e.target_id=p.dst AND e.type=p.type)") &&
+            !cbm_gbuf_replace_vectors(gb, store, project);
+    }
+    if (ok && docs) {
+        int n = 0;
+        const cbm_doc_candidate_t *rows = cbm_pipeline_doc_candidates(ctx->pipeline, &n);
+        cbm_model_cache_t *cache = cbm_gbuf_model(gb);
+        ok = (cache->complete && cache->partial_docs ?
+              cbm_store_doc_candidates_patch(store, project, rows, n) :
+              cbm_store_doc_candidates_replace(store, project, rows, n)) == CBM_STORE_OK;
+    }
+    if (ok) ok = cbm_model_save(store, gb, project);
+    cbm_gbuf_free(gb);
+    cbm_log_info("delta.semantic_model", "status", ok ? "refreshed" : "failed");
+    return ok ? 0 : CBM_NOT_FOUND;
 }

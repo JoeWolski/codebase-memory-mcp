@@ -1874,7 +1874,59 @@ TEST(lang_classify_reads_only_its_probe) {
 
 /* ── Suite ─────────────────────────────────────────────────────── */
 
+TEST(lang_rbuf_schema_and_nested_field) {
+    ASSERT_EQ(cbm_language_for_filename("messages.rbuf"), CBM_LANG_RBUF);
+    const char *src = "namespace test::types;\ninclude \"other.rbuf\";\n"
+                      "enum State : uint8 { OK = 0; }\n"
+                      "schema Event {\n // ignore ; }\n dictionary<string, array<State, 3>> values;\n}";
+    CBMFileResult *r = cbm_extract_file(src, (int)strlen(src), CBM_LANG_RBUF, "repo",
+                                        "messages.rbuf", 0, NULL, NULL);
+    ASSERT(r != NULL);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_EQ(r->defs.count, 5);
+    ASSERT(strstr(r->defs.items[4].qualified_name, ".test::types::Event.values") != NULL);
+    ASSERT_EQ(r->defs.items[4].start_line, 6);
+    ASSERT_EQ(r->defs.items[3].end_line, 7);
+    cbm_free_result(r);
+    src = "schema Broken { string value";
+    r = cbm_extract_file(src, (int)strlen(src), CBM_LANG_RBUF, "repo", "bad.rbuf", 0, NULL, NULL);
+    ASSERT(r != NULL);
+    ASSERT_TRUE(r->parse_incomplete);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(lang_build_declarations) {
+    ASSERT_EQ(cbm_language_for_filename("MODULE.bazel"), CBM_LANG_STARLARK);
+    ASSERT_EQ(cbm_language_for_filename("deps.MODULE.bazel"), CBM_LANG_STARLARK);
+    const char *src = "load(\"//tools:defs.bzl\", lib = \"custom_library\")\n"
+                      "lib(name = 'events', srcs = ['msg.rbuf'], deps = select({'//c:x': [':a']}))\n"
+                      "lib(name = computed())\n";
+    CBMFileResult *r = cbm_extract_file(src, (int)strlen(src), CBM_LANG_STARLARK, "repo",
+                                        "api/BUILD.bazel", 0, NULL, NULL);
+    ASSERT(r != NULL);
+    int count = 0, expressions = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        CBMDefinition d = r->defs.items[i];
+        if (!strcmp(d.label, "BazelExpression")) {
+            ASSERT_STR_EQ(d.signature, "computed()");
+            expressions++;
+        }
+        if (strcmp(d.label, "BazelTarget")) continue;
+        count++;
+        ASSERT_STR_EQ(d.name, "//api:events");
+        ASSERT_STR_EQ(d.extra_props[3], "//tools:defs.bzl%custom_library");
+        ASSERT(strstr(d.extra_props[5], "deps\t//c:x\t:a\n") != NULL);
+    }
+    cbm_free_result(r);
+    ASSERT_EQ(count, 1);
+    ASSERT_EQ(expressions, 1);
+    PASS();
+}
+
 SUITE(language) {
+    RUN_TEST(lang_rbuf_schema_and_nested_field);
+    RUN_TEST(lang_build_declarations);
     /* Extension: Tier 1 programming */
     RUN_TEST(lang_ext_go);
     RUN_TEST(lang_ext_python);

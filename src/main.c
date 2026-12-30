@@ -3176,6 +3176,13 @@ int main(int argc, char **argv) {
     }
 #endif
     cbm_daemon_process_role_t role = cbm_daemon_process_role(argc, argv);
+#ifdef __linux__
+    if (role == CBM_DAEMON_PROCESS_DAEMON && cbm_index_worker_pool_init(&argc, &argv)) {
+        process_initial_ppid = getppid();
+        role = cbm_daemon_process_role(argc, argv);
+        if (role != CBM_DAEMON_PROCESS_WORKER) return EXIT_FAILURE;
+    }
+#endif
     if (role == CBM_DAEMON_PROCESS_WORKER) {
         /* Before this process writes ANYTHING. A worker's stderr is a file the
          * supervisor keeps for post-mortem, and setvbuf only binds before a

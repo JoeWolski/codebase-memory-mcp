@@ -871,6 +871,13 @@ CBMPreprocessedSource *cbm_preprocess_with_map(const char *source, int source_le
             for (int i = 0; extra_defines[i]; i++)
                 dui.defines.push_back(extra_defines[i]);
         }
+        // An indexed dependency has no compilation timestamp. Use stable
+        // literals for the parser view so the wall clock cannot invalidate
+        // otherwise identical expanded syntax. Explicit caller defines win.
+        if (filename && !strncmp(filename, "@bazel-headers/", 15)) {
+            dui.defines.push_back("__DATE__=\"Jan  1 1970\"");
+            dui.defines.push_back("__TIME__=\"00:00:00\"");
+        }
         // Predefine collected export-macro candidates as empty, mirroring the
         // real compile command line (`/D "MODULE_API="`). Names already provided
         // by the caller win — never override an explicit define.

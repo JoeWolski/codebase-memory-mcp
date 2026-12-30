@@ -49,6 +49,7 @@ static void parse_hare_imports(CBMExtractCtx *ctx);
 static void parse_pascal_imports(CBMExtractCtx *ctx);
 static void parse_powershell_imports(CBMExtractCtx *ctx);
 static void parse_lisp_imports(CBMExtractCtx *ctx);
+void cbm_extract_bazel(CBMExtractCtx *ctx);
 static void parse_starlark_imports(CBMExtractCtx *ctx);
 static void parse_tcl_imports(CBMExtractCtx *ctx);
 static void parse_teal_imports(CBMExtractCtx *ctx);
@@ -5743,6 +5744,7 @@ static void parse_lisp_imports(CBMExtractCtx *ctx) {
 // --- Starlark imports ---
 // load("//pkg:file.bzl", "sym", ...) — an expression_statement -> call whose
 // function identifier is "load"; the first string argument is the module path.
+void cbm_extract_bazel(CBMExtractCtx *ctx);
 static void parse_starlark_imports(CBMExtractCtx *ctx) {
     CBMArena *a = ctx->arena;
     TSNodeStack stack;
@@ -6838,6 +6840,7 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
         break;
     case CBM_LANG_STARLARK:
         parse_starlark_imports(ctx);
+        cbm_extract_bazel(ctx);
         break;
     case CBM_LANG_TCL:
         parse_tcl_imports(ctx);

@@ -1169,6 +1169,152 @@ static void worker_check_task_temp_limit(cbm_index_worker_handle_t *handle) {
     }
 }
 
+#ifdef __linux__
+#include <sys/socket.h>
+#include <poll.h>
+#include "discover/discover.h"
+#include "mcp/mcp.h"
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sched.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+#include "pipeline/model_cache.h"
+
+/* A single-threaded worker keeps the verified executable resident. Give
+ * every request a private address space and process group, with the daemon
+ * as its direct parent so normal cancellation, resource limits, logging,
+ * publication fencing, waitpid and crash recovery stay authoritative. */
+static int pool_fd = -1;
+static pid_t pool_pid = -1;
+static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+enum { POOL_PACKET = 65536 };
+
+static void pool_close(void) {
+    if (pool_fd >= 0) close(pool_fd);
+    pool_fd = -1;
+    if (pool_pid > 0) {
+        while (waitpid(pool_pid, NULL, 0) < 0 && errno == EINTR) {}
+        pool_pid = -1;
+    }
+}
+
+static int pool_launch(char **argv, int log_fd) {
+    char packet[POOL_PACKET];
+    size_t used = 0;
+    for (int i = 0; argv[i]; i++) {
+        size_t n = strlen(argv[i]) + 1;
+        if (n > sizeof(packet) - used) return -1;
+        memcpy(packet + used, argv[i], n);
+        used += n;
+    }
+    struct iovec io = {packet, used};
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
+    struct msghdr msg = {.msg_iov=&io, .msg_iovlen=1, .msg_control=control.bytes,
+                         .msg_controllen=sizeof(control.bytes)};
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &log_fd, sizeof(int));
+    pthread_mutex_lock(&pool_lock);
+    int pid = -1;
+    if (pool_fd >= 0 && sendmsg(pool_fd, &msg, MSG_NOSIGNAL) == (ssize_t)used) {
+        ssize_t n;
+        io.iov_base = &pid;
+        io.iov_len = sizeof(pid);
+        do { n = recvmsg(pool_fd, &msg, MSG_CMSG_CLOEXEC); } while (n < 0 && errno == EINTR);
+        c = CMSG_FIRSTHDR(&msg);
+        if (n == sizeof(pid) && c && c->cmsg_type == SCM_RIGHTS && c->cmsg_level == SOL_SOCKET &&
+            c->cmsg_len == CMSG_LEN(sizeof(int))) {
+            int fd;
+            memcpy(&fd, CMSG_DATA(c), sizeof(fd));
+            char *root = cbm_mcp_get_string_arg(argv[6], "repo_path");
+            cbm_discover_arm_notification(fd, root);
+            free(root);
+        }
+        if (n != sizeof(pid)) pid = 0;
+    }
+    pthread_mutex_unlock(&pool_lock);
+    return pid;
+}
+
+bool cbm_index_worker_pool_init(int *argc, char ***argv) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC, 0, pair)) return false;
+    pool_pid = fork();
+    if (pool_pid) {
+        close(pair[1]);
+        if (pool_pid < 0) close(pair[0]);
+        else {
+            pool_fd = pair[0];
+            atexit(pool_close);
+        }
+        return false;
+    }
+    close(pair[0]);
+    /* Do not pin any daemon transport, readiness pipe or client stream. */
+    if (dup2(pair[1], 3) < 0) _exit(1);
+    cbm_posix_close_fds_from(4, cbm_posix_fd_close_cap());
+    int null_fd = open("/dev/null", O_RDWR);
+    if (null_fd < 0 || dup2(null_fd, 0) < 0 || dup2(null_fd, 1) < 0 || dup2(null_fd, 2) < 0)
+        _exit(1);
+    close(null_fd);
+    cbm_model_pool_init();
+    int last_child = -1;
+    static char packet[POOL_PACKET];
+    static char *args[INDEX_WORKER_ARGV_CAP];
+    for (;;) {
+        struct iovec io = {packet, sizeof(packet)};
+        union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
+        struct msghdr msg = {.msg_iov=&io, .msg_iovlen=1, .msg_control=control.bytes,
+                             .msg_controllen=sizeof(control.bytes)};
+        ssize_t n = recvmsg(3, &msg, MSG_CMSG_CLOEXEC);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0 || packet[n-1] || (msg.msg_flags & (MSG_TRUNC|MSG_CTRUNC))) _exit(0);
+        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+        if (!c || c->cmsg_type != SCM_RIGHTS || c->cmsg_level != SOL_SOCKET ||
+            c->cmsg_len != CMSG_LEN(sizeof(int))) _exit(1);
+        int output;
+        memcpy(&output, CMSG_DATA(c), sizeof(output));
+        int count = 0;
+        for (char *p = packet; p < packet+n; p += strlen(p)+1) {
+            if (count >= INDEX_WORKER_ARGV_CAP-1) _exit(1);
+            args[count++] = p;
+        }
+        args[count] = NULL;
+        int pid = -1;
+        struct pollfd last = {.fd=last_child, .events=POLLIN};
+        cbm_discover_worker_prepare(last_child < 0 || poll(&last, 1, 0) != 1);
+        if (last_child >= 0) close(last_child);
+        if (cbm_index_supervisor_capture_build_fingerprint())
+            pid = (int)syscall(SYS_clone, CLONE_PARENT|SIGCHLD, NULL, NULL, NULL, 0);
+        if (pid == 0) {
+            close(3);
+            if (setpgid(0, 0) || dup2(output, 1) < 0 || dup2(output, 2) < 0) _exit(127);
+            close(output);
+            *argc = count;
+            *argv = args;
+            return true;
+        }
+        last_child = -1;
+#ifdef SYS_pidfd_open
+        if (pid > 0) last_child = (int)syscall(SYS_pidfd_open, pid, 0);
+#endif
+        close(output);
+        io.iov_base = &pid;
+        io.iov_len = sizeof(pid);
+        int events = cbm_discover_notification_fd();
+        if (events >= 0) memcpy(CMSG_DATA(c), &events, sizeof(events));
+        else msg.msg_controllen = 0;
+        if (sendmsg(3, &msg, MSG_NOSIGNAL) != sizeof(pid)) _exit(1);
+    }
+}
+#endif
+
 static int worker_start_internal(const char *args_json, size_t memory_budget_bytes,
                                  const cbm_index_resource_policy_t *resource_policy,
                                  const char *task_db_path, bool single_thread,
@@ -1274,6 +1420,9 @@ static int worker_start_internal(const char *args_json, size_t memory_budget_byt
 
     cbm_proc_opts_t options = {0};
     options.bin = self;
+#ifdef __linux__
+    options.launch_worker = pool_launch;
+#endif
     options.argv = argv;
     options.log_file = handle->log_path;
     /* The subprocess tail remains authoritative for quiet-timeout activity.

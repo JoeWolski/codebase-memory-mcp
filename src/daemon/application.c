@@ -1,6 +1,7 @@
 /*
  * application.c — Daemon-owned CBM application sessions and thin-client wire.
  */
+#include "discover/release_headers.h"
 #include "daemon/application.h"
 #include "daemon/application_internal.h"
 
@@ -723,7 +724,8 @@ static bool application_watch_registration_allowed(const cbm_daemon_application_
         return false;
     }
     char boundary_error[CBM_SZ_1K];
-    return cbm_workspace_root_allowed(root, cbm_workspace_home_dir(), cbm_workspace_cache_dir(),
+    return cbm_release_allowed(root, cbm_mcp_server_allowed_root(session->mcp)) &&
+           cbm_workspace_root_allowed(root, cbm_workspace_home_dir(), cbm_workspace_cache_dir(),
                                       cbm_mcp_server_allowed_root(session->mcp), boundary_error,
                                       sizeof(boundary_error));
 }

@@ -435,6 +435,8 @@ EXTRACTION_SRCS = \
     $(CBM_DIR)/doclink_php.c \
     $(CBM_DIR)/doclink_c.c \
     $(CBM_DIR)/diagram.c \
+    $(CBM_DIR)/bazel.c \
+    $(CBM_DIR)/rbuf.c \
     $(CBM_DIR)/route_path.c \
     $(CBM_DIR)/openapi.c \
     $(CBM_DIR)/extract_nextjs.c \
@@ -460,6 +462,7 @@ LSP_SRCS = $(CBM_DIR)/lsp_all.c
 TS_RUNTIME_SRC = $(CBM_DIR)/ts_runtime.c
 TS_RUNTIME_DEPS = \
 	$(TS_RUNTIME_SRC) \
+	$(CBM_DIR)/header_tree.inc \
 	$(wildcard $(CBM_DIR)/vendored/ts_runtime/include/tree_sitter/*.h) \
 	$(wildcard $(CBM_DIR)/vendored/ts_runtime/src/*.c) \
 	$(wildcard $(CBM_DIR)/vendored/ts_runtime/src/*.h) \
@@ -521,6 +524,7 @@ DISCOVER_SRCS = \
     src/discover/gitignore_checked_parse.c \
     src/discover/gitignore_core.c \
     src/discover/gitignore_guard.c \
+    src/discover/release_headers.c \
     src/discover/discover.c
 
 # Graph buffer module (new)
@@ -531,6 +535,7 @@ PIPELINE_SRCS = \
     src/pipeline/fqn.c \
     src/pipeline/lsp_surface.c \
     src/pipeline/pipeline_delta.c \
+    src/pipeline/header_terms.c \
     src/pipeline/path_alias.c \
     src/pipeline/laravel_routing.c \
     src/pipeline/registry.c \
@@ -550,6 +555,7 @@ PIPELINE_SRCS = \
     src/pipeline/pass_gitdiff.c \
     src/pipeline/pass_configures.c \
     src/pipeline/pass_configlink.c \
+    src/pipeline/pass_build_graph.c \
     src/pipeline/pass_doclinks.c \
     src/pipeline/doc_links.c \
     src/pipeline/doc_links_cs.c \
@@ -580,6 +586,8 @@ PIPELINE_SRCS = \
     src/pipeline/pass_envjoin.c \
     src/pipeline/pass_ci.c \
     src/pipeline/pass_similarity.c \
+    src/pipeline/model_resident.c \
+    src/pipeline/model_cache.c \
     src/pipeline/pass_semantic_edges.c \
     src/pipeline/pass_complexity.c \
     src/pipeline/pass_importance.c \

@@ -143,6 +143,18 @@ bool cbm_gitignore_matches(const cbm_gitignore_t *gi, const char *rel_path, bool
     return cbm_gitignore_match_result(gi, rel_path, is_dir) > 0;
 }
 
+/* Fold effective rules, ignoring comments and whitespace-only changes. */
+uint64_t cbm_gitignore_signature(const cbm_gitignore_t *gi, uint64_t seed) {
+    const uint64_t prime = UINT64_C(1099511628211);
+    for (int i = 0; gi && i < gi->count; ++i) {
+        const gi_pattern_t *p = &gi->patterns[i];
+        for (const unsigned char *s = (const unsigned char *)p->pattern; *s; ++s)
+            seed = (seed ^ *s) * prime;
+        seed = (seed ^ (p->negated | (p->dir_only << 1) | (p->rooted << 2))) * prime;
+    }
+    return (seed ^ 255) * prime;
+}
+
 void cbm_gitignore_free(cbm_gitignore_t *gi) {
     if (!gi) {
         return;

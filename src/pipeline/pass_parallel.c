@@ -10,6 +10,8 @@
  *
  * Depends on: worker_pool, graph_buffer (shared IDs + merge), extraction (cbm.h)
  */
+#include "discover/release_headers.h"
+#include "header_cache.h"
 #include "foundation/constants.h"
 
 enum {
@@ -91,6 +93,7 @@ static const double PP_GRPC_ARGUMENT_CONF = 0.80; /* below a direct call of the 
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/compat_thread.h"
+#include "foundation/sha256.h"
 #include "foundation/mem_core.h"
 #include "graph_buffer/graph_buffer.h"
 #include "service_patterns.h"
@@ -270,7 +273,7 @@ static char *read_file(const char *path, int *out_len, long *out_size,
     if (out_status) {
         *out_status = CBM_READ_OK;
     }
-    FILE *f = cbm_fopen(path, "rb");
+    FILE *f = cbm_discovered_open(path);
     if (!f) {
         if (out_status) {
             *out_status = CBM_READ_OPEN_FAIL;
@@ -710,6 +713,8 @@ typedef struct {
     const char *project_name;
     const char *repo_path;
 
+    CBMHeaderCache *syntax;
+    CBMHashTable *header_trees;
     extract_worker_state_t *workers;
     int max_workers;
     _Atomic int next_worker_id;
@@ -1189,6 +1194,52 @@ static void pp_charge_probe(extract_ctx_t *ec, bool over) {
     cbm_mem_class_log(first_over ? "charge.first_over" : "charge.step");
 }
 
+/* Only retain shared syntax for known duplicates. The manifest predicts
+ * reuse, but a digest of the actual bytes authorizes each lookup. No path,
+ * include resolution or mutable extraction result is shared. */
+typedef struct {
+    cbm_mutex_t lock;
+    TSTree *tree;
+    int hits;
+} header_parse_t;
+
+static CBMHashTable *duplicate_headers(const cbm_pipeline_ctx_t *ctx) {
+    CBMHashTable *seen = NULL, *shared = NULL;
+    size_t budget = 16 * 1024 * 1024;
+    for (int i = 0; i < ctx->parse_manifest_count; i++) {
+        const cbm_file_hash_t *row = ctx->parse_manifest + i;
+        if (!row->sha256 || strncmp(row->rel_path, CBM_RELEASE_PREFIX, sizeof(CBM_RELEASE_PREFIX)-1))
+            continue;
+        if (!seen) {
+            seen = cbm_ht_create(256);
+            shared = cbm_ht_create(64);
+            if (!seen || !shared) break;
+        }
+        if (!cbm_ht_has(seen, row->sha256)) {
+            cbm_ht_set(seen, row->sha256, seen);
+            continue;
+        }
+        if (cbm_ht_has(shared, row->sha256) || row->size <= 0 || (size_t)row->size > budget)
+            continue;
+        header_parse_t *slot = calloc(1, sizeof(*slot));
+        if (!slot) break;
+        cbm_mutex_init(&slot->lock);
+        cbm_ht_set(shared, row->sha256, slot);
+        budget -= (size_t)row->size;
+    }
+    cbm_ht_free(seen);
+    return shared;
+}
+
+static void release_header_tree(const char *key, void *value, void *data) {
+    (void)key;
+    header_parse_t *slot = value;
+    *(int *)data += slot->hits;
+    ts_tree_delete(slot->tree);
+    cbm_mutex_destroy(&slot->lock);
+    free(slot);
+}
+
 static void extract_worker(int worker_id, void *ctx_ptr) {
     extract_ctx_t *ec = ctx_ptr;
     extract_worker_state_t *ws = &ec->workers[worker_id];
@@ -1381,6 +1432,19 @@ static void extract_worker(int worker_id, void *ctx_ptr) {
          * generated classes are composed before entering the common registry
          * and resolution lifecycle. */
         CBMIncludeScope include_scope = cbm_pipeline_include_scope(ec->pctx);
+        header_parse_t *slot = NULL;
+        if (ec->header_trees && fi->language == CBM_LANG_CPP &&
+            !strncmp(fi->rel_path, CBM_RELEASE_PREFIX, sizeof(CBM_RELEASE_PREFIX)-1)) {
+            cbm_header_cache_bind(ec->syntax);
+            char digest[65];
+            cbm_sha256_hex(source, (size_t)source_len, digest);
+            slot = cbm_ht_get(ec->header_trees, digest);
+            if (slot) {
+                cbm_mutex_lock(&slot->lock);
+                if (slot->tree) slot->hits++;
+                cbm_bind_header_tree(&slot->tree, source, source_len);
+            }
+        }
         CBMFileResult *result =
             cbm_pipeline_test_force_extract_null(ec->pctx, fi->language) ? NULL
             : fi->language == CBM_LANG_OBJECTSCRIPT_EXPORT
@@ -1392,6 +1456,11 @@ static void extract_worker(int worker_id, void *ctx_ptr) {
                                                  ec->macro_table, ec->return_type_table,
                                                  ec->pctx->test_declarations, &include_scope);
 
+        cbm_header_cache_bind(NULL);
+        if (slot) {
+            cbm_bind_header_tree(NULL, NULL, 0);
+            cbm_mutex_unlock(&slot->lock);
+        }
         uint64_t file_elapsed_ms = (extract_now_ns() - file_t0) / PP_USEC_PER_MS;
 
         if (!cbm_pipeline_test_extraction_ok(ec->pctx, fi->language, result)) {
@@ -1591,7 +1660,8 @@ static void merge_pkg_entries(cbm_pipeline_ctx_t *ctx, cbm_pkg_entries_t *pkg_en
      * by the main discoverer (package.json, composer.json — in
      * IGNORED_JSON_FILES) still feed pkgmap. Append into worker 0's
      * array so the existing merge below sees them. */
-    cbm_pkgmap_scan_repo(ctx->repo_path, &pkg_entries[0], ctx->excluded_dirs, ctx->excluded_count);
+    if (!ctx->isolated_addition)
+        cbm_pkgmap_scan_repo(ctx->repo_path, &pkg_entries[0], ctx->excluded_dirs, ctx->excluded_count);
     cbm_pipeline_set_pkgmap(cbm_pkgmap_build(pkg_entries, worker_count, ctx->project_name));
     for (int i = 0; i < worker_count; i++) {
         cbm_pkg_entries_free(&pkg_entries[i]);
@@ -1734,7 +1804,16 @@ int cbm_parallel_extract_ex(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
     CBM_PROF_START(t_dispatch);
     cbm_parallel_for_opts_t parallel_opts = {.max_workers = worker_count, .force_pthreads = false};
     cbm_scale_begin(&ec.scale, "parallel_extract", (long)file_count);
+    ec.header_trees = duplicate_headers(ctx);
+    if (ec.header_trees) ec.syntax = cbm_header_cache_open(ctx->repo_path);
     cbm_parallel_for(worker_count, extract_worker, &ec, parallel_opts);
+    cbm_header_cache_close(ec.syntax);
+    if (ec.header_trees) {
+        int hits = 0;
+        cbm_ht_foreach(ec.header_trees, release_header_tree, &hits);
+        cbm_ht_free(ec.header_trees);
+        cbm_log_info("headers.syntax", "reused", itoa_log(hits));
+    }
     pp_spill_if_projected_over(&ec);
     if (pp_spill_active(&ec) &&
         !atomic_load_explicit(&ec.over_budget_abort, memory_order_relaxed)) {
@@ -2228,6 +2307,7 @@ typedef struct {
      * again grow superlinear without saying so. */
     cbm_scale_probe_t scale;
     cbm_pipeline_ctx_t *pctx; /* spill store access */
+    CBMHeaderCache *syntax;
 } resolve_ctx_t;
 
 /* Minimum buffer space needed per arg JSON object */
@@ -5659,12 +5739,15 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
                                                 rc->project_name, rel, lang, result, true,
                                                 &lsp_keys, &lsp_vals, &lsp_count);
                 }
+                if (lang == CBM_LANG_CPP && !strncmp(rel, CBM_RELEASE_PREFIX, sizeof(CBM_RELEASE_PREFIX)-1))
+                    cbm_header_cache_bind(rc->syntax);
                 cbm_pxc_dispatch_file_with_php_bindings(
                     lang, result, lsp_source, lsp_source_len, rel, def_module, rc->cross_registries,
                     rc->module_def_index, rc->all_defs, rc->def_count,
                     own_lsp_map ? lsp_keys : imp_keys, own_lsp_map ? lsp_vals : imp_vals,
                     own_lsp_map ? lsp_count : imp_count, pp_rust_shared_registry_get, rc,
                     &php_vendor);
+                cbm_header_cache_bind(NULL);
                 if (own_lsp_map) {
                     cbm_pxc_free_import_map(lsp_keys, lsp_vals, lsp_count);
                 }
@@ -5901,7 +5984,14 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
     CBM_PROF_START(t_resolve_dispatch);
     cbm_parallel_for_opts_t opts = {.max_workers = worker_count, .force_pthreads = false};
     cbm_scale_begin(&rc.scale, "parallel_resolve", (long)file_count);
+    for (int i = 0; i < file_count; i++) {
+        if (!strncmp(files[i].rel_path, CBM_RELEASE_PREFIX, sizeof(CBM_RELEASE_PREFIX)-1)) {
+            rc.syntax = cbm_header_cache_open(ctx->repo_path);
+            break;
+        }
+    }
     cbm_parallel_for(worker_count, resolve_worker, &rc, opts);
+    cbm_header_cache_close(rc.syntax);
     cbm_scale_end(&rc.scale);
     CBM_PROF_END_N("parallel_resolve", "1_dispatch_workers_parallel", t_resolve_dispatch,
                    file_count);

@@ -218,6 +218,7 @@ typedef enum {
     CBM_LANG_VISUALBASIC, // VB.NET (.vb — WinForms, class libraries)
     CBM_LANG_ST,          // IEC 61131-3 Structured Text (.st)
     CBM_LANG_VB6,         // Visual Basic 6 / VBA (.bas/.cls/.frm/.ctl/.dsr/.pag — tree-sitter-vba)
+    CBM_LANG_RBUF,
     CBM_LANG_COUNT
 } CBMLanguage;
 
@@ -1987,6 +1988,9 @@ void cbm_result_compact_release_thread(void);
  * already one; the returned tree is then clamped back to `source_len`, so no
  * node range, point or text reaches past the real bytes. Every whole-file parse
  * goes through here, so a retained tree and a fallback re-parse agree. */
+/* Caller exclusively owns this slot for one extraction. Only the primary
+ * parse can consume it. Derived views still parse their own input. */
+void cbm_bind_header_tree(TSTree **slot, const char *source, int length);
 TSTree *cbm_parse_source(TSParser *parser, const char *source, uint32_t source_len,
                          TSParseOptions opts);
 
@@ -2240,6 +2244,7 @@ void cbm_extract_diagrams(CBMExtractCtx *ctx);
 bool cbm_diagram_fence_is_diagram(const char *source, TSNode block);
 const char *cbm_diagram_fence_labels(CBMExtractCtx *ctx, TSNode block);
 /* A diagram file (CBM_LANG_DIAGRAM): its format comes from its extension. */
+void cbm_extract_rbuf(CBMExtractCtx *ctx);
 void cbm_extract_diagram_file(CBMExtractCtx *ctx);
 
 /* OpenAPI / Swagger documents (openapi.c): a Route definition per operation and

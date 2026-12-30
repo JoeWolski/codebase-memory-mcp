@@ -421,6 +421,9 @@ cbm_store_t *cbm_store_open_path(const char *db_path);
 /* Open an existing file-backed database read-write without CREATE. Intended
  * for coordinated mutations where a missing/typo path must never materialize
  * a ghost database. Returns NULL when the file does not exist. */
+/* Existing sealed database only. Closing without an explicit commit rolls back. */
+cbm_store_t *cbm_store_open_patch(const char *path);
+int cbm_store_commit_patch(cbm_store_t *s);
 cbm_store_t *cbm_store_open_path_existing(const char *db_path);
 
 /* Open an existing file-backed database for querying only. Opened READ-ONLY
@@ -715,6 +718,7 @@ int cbm_store_find_node_ids_by_qns(cbm_store_t *s, const char *project, const ch
                                    int qn_count, int64_t *out_ids);
 
 /* Count nodes in project. Returns count or CBM_STORE_ERR. */
+int cbm_store_count_hashes(cbm_store_t *s, const char *project);
 int cbm_store_count_nodes(cbm_store_t *s, const char *project);
 
 int cbm_store_count_nodes_scoped(cbm_store_t *s, const char *project, const char *path);
@@ -863,12 +867,19 @@ int cbm_store_coverage_replace(cbm_store_t *s, const char *project, const cbm_co
 
 /* Replace coverage rows and their run metadata atomically. Passing NULL meta
  * clears any older metadata so it cannot be mistaken for the new row set. */
+int cbm_store_coverage_patch(cbm_store_t *s, const char *project, const cbm_coverage_row_t *old,
+                             int old_count, const cbm_coverage_row_t *rows, int count,
+                             const cbm_coverage_meta_t *meta);
 int cbm_store_coverage_replace_ex(cbm_store_t *s, const char *project,
                                   const cbm_coverage_row_t *rows, int count,
                                   const cbm_coverage_meta_t *meta);
 
 /* Fetch all coverage rows (ordered by rel_path). Caller frees via
  * cbm_store_free_coverage. */
+int cbm_store_coverage_exclusions(cbm_store_t *s, const char *project, cbm_coverage_row_t **out,
+                                  int *count);
+int cbm_store_coverage_summary(cbm_store_t *s, const char *project, cbm_coverage_row_t **out,
+                               int *count);
 int cbm_store_coverage_get(cbm_store_t *s, const char *project, cbm_coverage_row_t **out,
                            int *count);
 
@@ -1245,6 +1256,9 @@ typedef struct {
  * (not in the schema): a database written by an older build has none, and
  * readers treat that as "no candidates". */
 int cbm_store_doc_candidates_replace(cbm_store_t *s, const char *project,
+                                     const cbm_doc_candidate_t *rows, int count);
+/* Replace sections in the current delta snapshot, including removed sections. */
+int cbm_store_doc_candidates_patch(cbm_store_t *s, const char *project,
                                      const cbm_doc_candidate_t *rows, int count);
 
 /* The candidates of one section (section_qn) or for one function (target_qn;

@@ -8965,15 +8965,8 @@ TEST(incremental_shell_deploy_edit_keeps_its_edges) {
     PASS();
 }
 
-/* Discovery indexes the configuration files of a deploy/ directory and skips
- * its program source; every incremental route rediscovers with the same rule,
- * so a manifest added there later reaches the graph, and the result equals a
- * fresh full index of the same tree. Two additions: the first takes the route
- * the planner picks, the second the forced full-load (legacy partial) route;
- * then an edit of a manifest there (closure repair declines a changed
- * Kubernetes manifest: full route), an edit of the program source there,
- * which changes no input (no-op route), and an edit of the deploy script
- * (closure repair). */
+/* All routes must see configuration, scripts and program source under
+ * deploy/. Compare manifest additions and script edits with a clean index. */
 static int deploy_inc_files(const char *db_path) {
     return k8s_inc_count(db_path, "SELECT COUNT(*) FROM nodes WHERE label='File' AND "
                                   "file_path LIKE 'deploy/%'");
@@ -9082,8 +9075,8 @@ TEST(incremental_sees_config_added_under_deploy) {
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/depinc.db", tmp);
     static const char deploys[] = "SELECT COUNT(*) FROM edges WHERE type='DEPLOYS'";
-    static const char copied[] = "SELECT COUNT(*) FROM nodes WHERE file_path='deploy/main.py'";
-    /* the same function outside deploy/ is indexed: the rule is what drops the copy */
+    static const char copied[] = "SELECT COUNT(*) FROM nodes WHERE file_path='deploy/main.py' AND label='Function' AND name='serve'";
+    /* Both declarations must remain independently searchable. */
     static const char original[] = "SELECT COUNT(*) FROM nodes WHERE file_path='app.py' AND "
                                    "label='Function' AND name='serve'";
     static const char added[] = "SELECT COUNT(*) FROM nodes WHERE label='File' AND "
@@ -9127,7 +9120,7 @@ TEST(incremental_sees_config_added_under_deploy) {
     char fresh3[512];
     snprintf(fresh3, sizeof(fresh3), "%s/fresh3.db", tmp);
     int renamed_fresh = k8s_inc_index(repo, fresh3) == 0 ? k8s_inc_count(fresh3, renamed) : -1;
-    /* an edit of the program source there changes no input: nothing to do */
+    /* An edit to deployment source must trigger repair. */
     write_temp_file(repo, "deploy/main.py", "def serve():\n    return 3\n");
     int rc_fourth = k8s_inc_index(repo, db_path);
     cbm_incremental_route_t fourth_route = cbm_pipeline_incremental_test_last_route();
@@ -9145,20 +9138,20 @@ TEST(incremental_sees_config_added_under_deploy) {
     th_rmtree(tmp);
 
     ASSERT_EQ(rc_full, 0);
-    ASSERT_EQ(files_full, 2); /* app.yaml and install.sh; deploy/main.py is program source */
-    ASSERT_EQ(copied_full, 0);
+    ASSERT_EQ(files_full, 3); /* app.yaml, install.sh and main.py */
+    ASSERT_EQ(copied_full, 1);
     ASSERT_EQ(original_full, 1);
     ASSERT_EQ(rc_first, 0);
     ASSERT_NEQ(first_route, CBM_INCREMENTAL_ROUTE_NONE);
     ASSERT_NEQ(first_route, CBM_INCREMENTAL_ROUTE_NOOP);
-    ASSERT_EQ(files_first, 3);
+    ASSERT_EQ(files_first, 4);
     ASSERT_EQ(fresh_first, files_first);
     ASSERT_EQ(rc_second, 0);
     ASSERT_EQ(second_route, CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL);
-    ASSERT_EQ(files_second, 4);
+    ASSERT_EQ(files_second, 5);
     ASSERT_EQ(fresh_second, files_second);
     ASSERT_EQ(added_second, 2);
-    ASSERT_EQ(copied_second, 0);
+    ASSERT_EQ(copied_second, 1);
     ASSERT_EQ(original_second, 1);
     ASSERT_EQ(rc_third, 0);
     ASSERT_NEQ(third_route, CBM_INCREMENTAL_ROUTE_NONE);
@@ -9166,8 +9159,8 @@ TEST(incremental_sees_config_added_under_deploy) {
     ASSERT_EQ(renamed_third, 1);
     ASSERT_EQ(renamed_fresh, renamed_third);
     ASSERT_EQ(rc_fourth, 0);
-    ASSERT_EQ(fourth_route, CBM_INCREMENTAL_ROUTE_NOOP);
-    ASSERT_EQ(copied_fourth, 0);
+    ASSERT_EQ(fourth_route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(copied_fourth, 1);
     ASSERT_EQ(rc_fifth, 0);
     ASSERT_EQ(fifth_route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
     ASSERT_EQ(deploys_fifth, 1);

@@ -565,7 +565,8 @@ TEST(repro_call_node_manifest_live_specs_contain_only_expected_primary_entries) 
          * (doc_pdf.c, doc_adoc.c). */
         if (language == CBM_LANG_NIM || language == CBM_LANG_OBJECTSCRIPT_EXPORT ||
             language == CBM_LANG_PDF || language == CBM_LANG_ASCIIDOC ||
-            language == CBM_LANG_DIAGRAM || language == CBM_LANG_OPENAPI) {
+            language == CBM_LANG_DIAGRAM || language == CBM_LANG_RBUF ||
+            language == CBM_LANG_OPENAPI) {
             continue;
         }
         if (!spec || spec->language != language) {

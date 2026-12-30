@@ -137,6 +137,7 @@ struct cbm_store {
     const void *progress_owner; /* exclusive native progress guard token */
     const char *db_path;        /* heap-allocated, or NULL for :memory: */
     char errbuf[CBM_SZ_512];
+    bool patch; /* nested store batches use savepoints under the publication transaction */
     bool read_batch;                /* a read batch's transaction is open */
     uint64_t read_batch_started_ms; /* when it was last (re)begun */
     /* In-memory adjacency (graph_mem.h). Only a read-only query store of a
@@ -214,6 +215,15 @@ static void store_set_error_sqlite_on(cbm_store_t *s, sqlite3 *db, const char *p
 static int exec_sql(cbm_store_t *s, const char *sql) {
     if (!s || !s->db) {
         return CBM_STORE_ERR;
+    }
+    if (s->patch) {
+        /* An automatic rollback (disk full, I/O failure) must never turn
+         * later writes into separate autocommit operations. */
+        if (sqlite3_get_autocommit(s->db)) return CBM_STORE_ERR;
+        if (!strcmp(sql, "BEGIN;") || !strcmp(sql, "BEGIN IMMEDIATE;"))
+            sql = "SAVEPOINT cbm_batch;";
+        else if (!strcmp(sql, "COMMIT;")) sql = "RELEASE cbm_batch;";
+        else if (!strcmp(sql, "ROLLBACK;")) sql = "ROLLBACK TO cbm_batch; RELEASE cbm_batch;";
     }
     char *err = NULL;
     int rc = sqlite3_exec(s->db, sql, NULL, NULL, &err);
@@ -657,7 +667,7 @@ static int fts_backfill_try(cbm_store_t *s, const char *project, int64_t after_i
                      " SELECT id, %s, " FTS_QN_EXPR ", label, file_path%s FROM nodes%s;",
                      with_body ? ", body" : "", camel ? "cbm_camel_split(name)" : "name",
                      with_body ? ", " FTS_BODY_EXPR : "",
-                     project ? " WHERE project = ?1 AND id > ?2" : "");
+                     project ? " NOT INDEXED WHERE project = ?1 AND id > ?2" : "");
     if (n <= 0 || (size_t)n >= sizeof(sql)) {
         return CBM_STORE_ERR;
     }
@@ -1036,7 +1046,7 @@ static int store_authorizer(void *user_data, int action, const char *p3, const c
     }
 }
 
-static cbm_store_t *store_open_internal(const char *path, bool in_memory, bool create) {
+static cbm_store_t *store_open_mode(const char *path, bool in_memory, bool create, bool patch) {
     cbm_store_t *s = calloc(CBM_ALLOC_ONE, sizeof(cbm_store_t));
     if (!s) {
         return NULL;
@@ -1084,6 +1094,17 @@ static cbm_store_t *store_open_internal(const char *path, bool in_memory, bool c
     sqlite3_create_function(s->db, "cbm_camel_split", SKIP_ONE, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
                             NULL, sqlite_camel_split, NULL, NULL);
 
+    if (patch) {
+        if (exec_sql(s, ST_WRITE_CACHE_SQL) != CBM_STORE_OK ||
+            exec_sql(s, "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;"
+                        "PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=2147418112;"
+                        "BEGIN IMMEDIATE;") != CBM_STORE_OK) {
+            cbm_store_close(s);
+            return NULL;
+        }
+        s->patch = true;
+        return s;
+    }
     if (configure_pragmas(s, in_memory, false) != CBM_STORE_OK || init_schema(s) != CBM_STORE_OK ||
         create_user_indexes(s) != CBM_STORE_OK) {
         sqlite3_close(s->db);
@@ -1093,6 +1114,20 @@ static cbm_store_t *store_open_internal(const char *path, bool in_memory, bool c
     }
 
     return s;
+}
+
+static cbm_store_t *store_open_internal(const char *path, bool in_memory, bool create) {
+    return store_open_mode(path, in_memory, create, false);
+}
+
+cbm_store_t *cbm_store_open_patch(const char *path) {
+    return store_open_mode(path, false, false, true);
+}
+
+int cbm_store_commit_patch(cbm_store_t *s) {
+    if (!s || !s->patch || sqlite3_get_autocommit(s->db)) return CBM_STORE_ERR;
+    return sqlite3_exec(s->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK
+               ? CBM_STORE_OK : CBM_STORE_ERR;
 }
 
 /* ── Shared page-cache slab ──────────────────────────────────────────
@@ -4037,6 +4072,18 @@ int cbm_store_get_file_outline(cbm_store_t *s, const char *project, const char *
     return CBM_STORE_OK;
 }
 
+int cbm_store_count_hashes(cbm_store_t *s, const char *project) {
+    sqlite3_stmt *stmt = NULL;
+    int count = -1;
+    if (sqlite3_prepare_v2(s->db, "SELECT COUNT(*) FROM file_hashes WHERE project=?1",
+                           -1, &stmt, NULL) == SQLITE_OK) {
+        bind_text(stmt, 1, project);
+        if (sqlite3_step(stmt) == SQLITE_ROW) count = sqlite3_column_int(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    return count;
+}
+
 int cbm_store_count_nodes(cbm_store_t *s, const char *project) {
     if (!s || !s->db) {
         return 0;
@@ -4965,7 +5012,8 @@ static int index_checkout_write(cbm_store_t *s, const char *project, const char 
 /* Materialize once at publication, after replacement and deleted-file pruning.
  * json_each sees a safe marker array for malformed/legacy non-array payloads.
  * The side table cascades with its authoritative coverage rows. */
-static int coverage_index_unresolved_candidates(cbm_store_t *s, const char *project) {
+static int coverage_index_unresolved_candidates(cbm_store_t *s, const char *project,
+                                                 const char *path) {
     static const char sql[] =
         "INSERT OR IGNORE INTO index_unresolved_candidates(project, candidate, rel_path) "
         "SELECT c.project, CASE WHEN j.type != 'object' OR "
@@ -4977,7 +5025,7 @@ static int coverage_index_unresolved_candidates(cbm_store_t *s, const char *proj
         "WHEN json_valid(c.detail) THEN CASE WHEN json_type(c.detail) = 'array' "
         "THEN c.detail ELSE '[{\"truncated\":true}]' END "
         "ELSE '[{\"truncated\":true}]' END) j "
-        "WHERE c.project = ?1 AND c.kind = 'unresolved_calls' AND "
+        "WHERE c.project = ?1 %s AND c.kind = 'unresolved_calls' AND "
         "(j.type != 'object' OR json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' "
         "END, '$.truncated') = 1 OR "
         "(json_type(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '$.candidate') = "
@@ -4985,11 +5033,14 @@ static int coverage_index_unresolved_candidates(cbm_store_t *s, const char *proj
         "length(json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, "
         "'$.candidate')) > 0));";
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+    char query[sizeof(sql) + 32];
+    snprintf(query, sizeof(query), sql, path ? "AND c.rel_path=?2" : "");
+    if (sqlite3_prepare_v2(s->db, query, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
         store_set_error_sqlite(s, "unresolved candidate index prepare");
         return CBM_STORE_ERR;
     }
     bind_text(stmt, SKIP_ONE, project);
+    if (path) bind_text(stmt, ST_COL_2, path);
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) {
@@ -5068,6 +5119,85 @@ static int coverage_write_metadata(cbm_store_t *s, const char *project,
         return CBM_STORE_ERR;
     }
     return index_checkout_write(s, project, meta->indexed_checkout_sha);
+}
+
+static int diagnostic_key(const void *a, const void *b) {
+    const cbm_coverage_row_t *x = a, *y = b;
+    int rc = strcmp(x->rel_path, y->rel_path);
+    return rc ? rc : strcmp(x->kind, y->kind);
+}
+
+/* The old array is in the primary-key order returned by coverage_get.
+ * Keep last-write-wins semantics for duplicate keys via the full route. */
+int cbm_store_coverage_patch(cbm_store_t *s, const char *project, const cbm_coverage_row_t *old,
+                             int old_count, const cbm_coverage_row_t *rows, int count,
+                             const cbm_coverage_meta_t *meta) {
+    cbm_coverage_row_t *sorted = count ? malloc((size_t)count * sizeof(*sorted)) : NULL;
+    if (count && !sorted) return CBM_STORE_ERR;
+    for (int i = 0; i < count; i++) {
+        if (!rows[i].rel_path || !rows[i].kind) goto replace;
+        sorted[i] = rows[i];
+    }
+    if (count) qsort(sorted, (size_t)count, sizeof(*sorted), diagnostic_key);
+    for (int i = 1; i < count; i++) {
+        if (!diagnostic_key(sorted+i-1, sorted+i)) goto replace;
+    }
+    sqlite3_stmt *del = NULL, *put = NULL;
+    if (exec_sql(s, "BEGIN;") != CBM_STORE_OK) { free(sorted); return CBM_STORE_ERR; }
+    bool ok = sqlite3_prepare_v2(s->db, "DELETE FROM index_coverage WHERE project=?1"
+                                 " AND rel_path=?2 AND kind=?3", -1, &del, NULL) == SQLITE_OK &&
+              sqlite3_prepare_v2(s->db, "INSERT INTO index_coverage(project,rel_path,kind,detail)"
+                                 " SELECT ?1,?2,?3,?4 WHERE ?3 LIKE 'not_indexed%' OR EXISTS"
+                                 "(SELECT 1 FROM file_hashes WHERE project=?1 AND rel_path=?2)",
+                                 -1, &put, NULL) == SQLITE_OK;
+    int written = 0;
+    for (int i = 0, j = 0; ok && (i < old_count || j < count);) {
+        int cmp = i == old_count ? 1 : j == count ? -1 : diagnostic_key(old+i, sorted+j);
+        if (!cmp && !strcmp(old[i].detail ? old[i].detail : "",
+                            sorted[j].detail ? sorted[j].detail : "")) {
+            i++;
+            j++;
+            continue;
+        }
+        if (cmp <= 0) {
+            sqlite3_reset(del);
+            bind_text(del, 1, project);
+            bind_text(del, 2, old[i].rel_path);
+            bind_text(del, 3, old[i++].kind);
+            ok = sqlite3_step(del) == SQLITE_DONE;
+            written++;
+        }
+        if (ok && cmp >= 0) {
+            const cbm_coverage_row_t *r = sorted + j++;
+            sqlite3_reset(put);
+            bind_text(put, 1, project);
+            bind_text(put, 2, r->rel_path);
+            bind_text(put, 3, r->kind);
+            bind_text(put, 4, r->detail ? r->detail : "");
+            ok = sqlite3_step(put) == SQLITE_DONE;
+            if (ok && !strcmp(r->kind, "unresolved_calls"))
+                ok = coverage_index_unresolved_candidates(s, project, r->rel_path) == CBM_STORE_OK;
+            written++;
+        }
+    }
+    sqlite3_finalize(del);
+    sqlite3_finalize(put);
+    free(sorted);
+    if (!ok || coverage_write_metadata(s, project, meta) != CBM_STORE_OK ||
+        exec_sql(s, "COMMIT;") != CBM_STORE_OK) {
+        (void)exec_sql(s, "ROLLBACK;");
+        return CBM_STORE_ERR;
+    }
+    char number[32];
+    snprintf(number, sizeof(number), "%d", written);
+    cbm_log_info("coverage.patch", "writes", number);
+    return CBM_STORE_OK;
+replace:
+    free(sorted);
+    /* The isolated transaction supplied only exclusion rows. A wholesale
+     * replacement would discard retained diagnostics. Retry on a stage. */
+    if (s->patch) return CBM_STORE_ERR;
+    return cbm_store_coverage_replace_ex(s, project, rows, count, meta);
 }
 
 int cbm_store_coverage_replace_ex(cbm_store_t *s, const char *project,
@@ -5167,7 +5297,7 @@ int cbm_store_coverage_replace_ex(cbm_store_t *s, const char *project,
         (cov_t1.tv_sec - cov_t0.tv_sec) * 1000 + (cov_t1.tv_nsec - cov_t0.tv_nsec) / 1000000;
     cov_t0 = cov_t1;
 
-    if (coverage_index_unresolved_candidates(s, project) != CBM_STORE_OK) {
+    if (coverage_index_unresolved_candidates(s, project, NULL) != CBM_STORE_OK) {
         (void)exec_sql(s, "ROLLBACK;");
         return CBM_STORE_ERR;
     }
@@ -5269,6 +5399,25 @@ static int coverage_query_rows(cbm_store_t *s, const char *project, const char *
     *out = arr;
     *count = n;
     return CBM_STORE_OK;
+}
+
+int cbm_store_coverage_exclusions(cbm_store_t *s, const char *project, cbm_coverage_row_t **out,
+                                  int *count) {
+    return coverage_query_rows(s, project, "not_indexed_dir",
+        "SELECT rel_path,kind,detail FROM index_coverage WHERE project=?1 "
+        "AND kind IN (?2,'not_indexed_file') ORDER BY rel_path,kind", out, count);
+}
+
+int cbm_store_coverage_summary(cbm_store_t *s, const char *project, cbm_coverage_row_t **out,
+                               int *count) {
+    /* Index responses count unresolved rows but never print their JSON. */
+    return coverage_query_rows(s, project, "unresolved_calls",
+        "SELECT rel_path,kind,detail FROM (SELECT rel_path,kind,detail FROM index_coverage "
+        "INDEXED BY idx_index_coverage_project_kind WHERE project=?1 AND kind < ?2 "
+        "AND kind NOT IN ('not_indexed_dir','not_indexed_file') UNION ALL "
+        "SELECT rel_path,kind,detail FROM index_coverage INDEXED BY idx_index_coverage_project_kind "
+        "WHERE project=?1 AND kind > ?2 ORDER BY rel_path,kind) "
+        "UNION ALL SELECT '',kind,'' FROM index_coverage WHERE project=?1 AND kind=?2", out, count);
 }
 
 int cbm_store_coverage_get_path(cbm_store_t *s, const char *project, const char *rel_path,
@@ -12303,8 +12452,8 @@ static const char DOC_CANDIDATES_DDL[] =
     "CREATE INDEX IF NOT EXISTS idx_doc_link_candidates_target "
     "ON doc_link_candidates(project, target_qn);";
 
-int cbm_store_doc_candidates_replace(cbm_store_t *s, const char *project,
-                                     const cbm_doc_candidate_t *rows, int count) {
+static int write_doc_candidates(cbm_store_t *s, const char *project,
+                                     const cbm_doc_candidate_t *rows, int count, bool partial) {
     if (!s || !s->db || !project || count < 0 || (count > 0 && !rows)) {
         return CBM_STORE_ERR;
     }
@@ -12313,7 +12462,12 @@ int cbm_store_doc_candidates_replace(cbm_store_t *s, const char *project,
     }
     sqlite3_stmt *del = NULL;
     sqlite3_stmt *ins = NULL;
-    bool ok = sqlite3_prepare_v2(s->db, "DELETE FROM doc_link_candidates WHERE project = ?1;",
+    const char *remove = partial ?
+        "DELETE FROM doc_link_candidates WHERE project=?1 AND section_qn IN"
+        " (SELECT qualified_name FROM old_inputs WHERE label='Section' UNION"
+        " SELECT qualified_name FROM model_nodes WHERE label='Section')" :
+        "DELETE FROM doc_link_candidates WHERE project=?1";
+    bool ok = sqlite3_prepare_v2(s->db, remove,
                                  CBM_NOT_FOUND, &del, NULL) == SQLITE_OK &&
               sqlite3_prepare_v2(s->db,
                                  "INSERT INTO doc_link_candidates "
@@ -12346,6 +12500,17 @@ int cbm_store_doc_candidates_replace(cbm_store_t *s, const char *project,
         return CBM_STORE_ERR;
     }
     return exec_sql(s, "COMMIT;");
+}
+
+int cbm_store_doc_candidates_replace(cbm_store_t *s, const char *project,
+                                     const cbm_doc_candidate_t *rows, int count) {
+    return write_doc_candidates(s, project, rows, count, false);
+}
+
+int cbm_store_doc_candidates_patch(cbm_store_t *s, const char *project,
+                                     const cbm_doc_candidate_t *rows, int count) {
+    if (!s || !s->patch) return CBM_STORE_ERR;
+    return write_doc_candidates(s, project, rows, count, true);
 }
 
 /* Does the database hold the candidates table? CBM_STORE_NOT_FOUND: no (a

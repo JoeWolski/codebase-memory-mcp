@@ -512,16 +512,20 @@ int cbm_sem_compose(cbm_sem_vec_t *out, int count, cbm_sem_token_vec_fn get, con
 typedef struct {
     char *token;
     int doc_freq;
+    cbm_sem_term_state_t *state;
     cbm_sem_vec_t enriched_vec; /* context-enriched via co-occurrence */
 } corpus_entry_t;
 
 struct cbm_sem_corpus {
+    void *cache;
+    cbm_sem_term_lookup_fn lookup;
     CBMHashTable *token_map; /* token → index into entries[] */
     corpus_entry_t *entries;
     int entry_count;
     int entry_cap;
     int doc_count;
-    bool finalized;
+    bool finalized, borrowed;
+    float *weights;
 
     /* Per-document token lists for co-occurrence pass */
     int **doc_token_ids;
@@ -549,7 +553,10 @@ static int corpus_get_or_add(cbm_sem_corpus_t *c, const char *token) {
     }
     int idx = c->entry_count++;
     c->entries[idx].token = cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, token);
-    c->entries[idx].doc_freq = 0;
+    cbm_sem_term_state_t *state = c->lookup ? c->lookup(c->cache, token) : NULL;
+    c->entries[idx].state = state;
+    if (state) state->live = true;
+    c->entries[idx].doc_freq = state && !state->dirty ? state->df : 0;
     memset(&c->entries[idx].enriched_vec, 0, sizeof(cbm_sem_vec_t));
     snprintf(idx_buf, sizeof(idx_buf), "%d", idx);
     cbm_ht_set(c->token_map, cbm_mem_strdup(CBM_MEM_CLASS_SEMANTIC, token),
@@ -563,6 +570,32 @@ cbm_sem_corpus_t *cbm_sem_corpus_new(void) {
         c->token_map = cbm_ht_create(CORPUS_INIT_CAP);
     }
     return c;
+}
+
+bool cbm_sem_corpus_bind(cbm_sem_corpus_t *c, int **ids, int *counts, int count) {
+    if (!c || c->doc_count || !ids || !counts) return false;
+    c->borrowed = true;
+    c->doc_token_ids = ids;
+    c->doc_token_counts = counts;
+    c->doc_count = count;
+    return true;
+}
+
+bool cbm_sem_corpus_bind_term(cbm_sem_corpus_t *c, const char *name, int index, int df) {
+    if (corpus_get_or_add(c, name) != index || !c->entries[index].state) return false;
+    c->entries[index].doc_freq = df;
+    return true;
+}
+
+void cbm_sem_corpus_cache(cbm_sem_corpus_t *c, void *context, cbm_sem_term_lookup_fn lookup) {
+    c->cache = context;
+    c->lookup = lookup;
+}
+
+bool cbm_sem_corpus_changed(const cbm_sem_corpus_t *c, int index) {
+    if (index < 0 || index >= c->entry_count) return true;
+    const cbm_sem_term_state_t *state = c->entries[index].state;
+    return !state || state->changed;
 }
 
 void cbm_sem_corpus_add_doc(cbm_sem_corpus_t *corpus, const char **tokens, int count) {
@@ -612,7 +645,8 @@ void cbm_sem_corpus_add_doc(cbm_sem_corpus_t *corpus, const char **tokens, int c
         }
         if (is_new) {
             seen[seen_count++] = tid;
-            corpus->entries[tid].doc_freq++;
+            if (!corpus->entries[tid].state || corpus->entries[tid].state->dirty)
+                corpus->entries[tid].doc_freq++;
         }
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, seen);
@@ -671,6 +705,8 @@ static void batch_resolve_one_doc(batch_resolve_ctx_t *bc, int doc_index, int *s
         if (tid < 0) {
             continue;
         }
+        const cbm_sem_term_state_t *state = bc->corpus->entries[tid].state;
+        if (state && !state->dirty) continue;
         /* Unique-per-doc check for IDF */
         bool is_new = true;
         for (int j = 0; j < seen_count; j++) {
@@ -823,8 +859,20 @@ typedef struct {
 
 typedef struct {
     int *offsets;        /* offsets[entry_count + 1], prefix sum of occurrences */
+    corpus_entry_t *cached;
     cooccur_pos_t *flat; /* flat array of positions, total = offsets[entry_count] */
 } reverse_index_t;
+
+static int occurrence_stride(int count) {
+    return count >= 2 * CBM_SEM_MAX_OCCUR ? count / CBM_SEM_MAX_OCCUR : 1;
+}
+
+static cooccur_pos_t occurrence_at(const reverse_index_t *rev, int tid, int p) {
+    if (!rev->cached) return rev->flat[p];
+    const cbm_sem_term_state_t *s = rev->cached[tid].state;
+    uint64_t entry = s->positions[p];
+    return (cooccur_pos_t){s->ordinal[entry >> 32]-1, (int32_t)entry};
+}
 
 /* Tagged source vector: sparse (~30% of tokens, 8 inline nonzeros) or dense int8
  * reference into PRETRAINED_VECTOR_BLOB (no copy). Dense path converts int8→float
@@ -896,18 +944,12 @@ typedef struct {
  * Reads neighbors within ±CBM_SEM_WINDOW positions across all documents that
  * reference this token id via the reverse index. */
 static void cooccur_sparse_one_target(cooccur_sparse_ctx_t *cc, int tid, cbm_sem_vec_t *target) {
-    int occ_start = cc->rev->offsets[tid];
-    int occ_end = cc->rev->offsets[tid + SKIP_ONE];
-    /* Frequent-token subsampling: stride over occurrences when a token is very
-     * common so the enriched vector's direction is preserved (it's normalized
-     * after) while bounding work to ~CBM_SEM_MAX_OCCUR samples. See semantic.h. */
-    int occ_step = SKIP_ONE;
-    if (occ_end - occ_start > CBM_SEM_MAX_OCCUR) {
-        occ_step = (occ_end - occ_start) / CBM_SEM_MAX_OCCUR;
-    }
+    int occ_start = cc->rev->cached ? 0 : cc->rev->offsets[tid];
+    int occ_end = cc->rev->cached ? cc->entries[tid].state->occurrences : cc->rev->offsets[tid+1];
+    int occ_step = occurrence_stride(occ_end - occ_start);
     for (int p = occ_start; p < occ_end; p += occ_step) {
-        int d = cc->rev->flat[p].doc_id;
-        int i = cc->rev->flat[p].pos;
+        cooccur_pos_t pair = occurrence_at(cc->rev, tid, p);
+        int d = pair.doc_id, i = pair.pos;
         int *ids = cc->doc_token_ids[d];
         int len = cc->doc_token_counts[d];
         for (int w = -CBM_SEM_WINDOW; w <= CBM_SEM_WINDOW; w++) {
@@ -951,6 +993,11 @@ static void cooccur_worker_sparse(int worker_id, void *ctx_ptr) {
                 tile_end = chunk_end;
             }
             for (int tid = tile_start; tid < tile_end; tid++) {
+                cbm_sem_term_state_t *state = cc->entries[tid].state;
+                if (state && !state->dirty) {
+                    cc->entries[tid].enriched_vec = state->first;
+                    continue;
+                }
                 sem_target_init_from_src(&cc->entries[tid].enriched_vec, &cc->src_entries[tid]);
                 cooccur_sparse_one_target(cc, tid, &cc->entries[tid].enriched_vec);
             }
@@ -985,16 +1032,12 @@ static inline void sem_vec_add_int8_scaled(cbm_sem_vec_t *dst, const int8_t *src
 /* RRI pass 2 accumulator for a single target token, reading int8-quantized
  * pass1 vectors as the source. */
 static void cooccur_int8_one_target(cooccur_int8_ctx_t *cc, int tid, cbm_sem_vec_t *target) {
-    int occ_start = cc->rev->offsets[tid];
-    int occ_end = cc->rev->offsets[tid + SKIP_ONE];
-    /* Frequent-token subsampling (see cooccur_sparse_one_target / semantic.h). */
-    int occ_step = SKIP_ONE;
-    if (occ_end - occ_start > CBM_SEM_MAX_OCCUR) {
-        occ_step = (occ_end - occ_start) / CBM_SEM_MAX_OCCUR;
-    }
+    int occ_start = cc->rev->cached ? 0 : cc->rev->offsets[tid];
+    int occ_end = cc->rev->cached ? cc->entries[tid].state->occurrences : cc->rev->offsets[tid+1];
+    int occ_step = occurrence_stride(occ_end - occ_start);
     for (int p = occ_start; p < occ_end; p += occ_step) {
-        int d = cc->rev->flat[p].doc_id;
-        int i = cc->rev->flat[p].pos;
+        cooccur_pos_t pair = occurrence_at(cc->rev, tid, p);
+        int d = pair.doc_id, i = pair.pos;
         int *ids = cc->doc_token_ids[d];
         int len = cc->doc_token_counts[d];
         for (int w = -CBM_SEM_WINDOW; w <= CBM_SEM_WINDOW; w++) {
@@ -1011,6 +1054,28 @@ static void cooccur_int8_one_target(cooccur_int8_ctx_t *cc, int tid, cbm_sem_vec
             }
             float weight = CBM_SEM_UNIT_POS / (float)abs(w);
             sem_vec_add_int8_scaled(target, &cc->pass1_q[(size_t)nid * CBM_SEM_DIM], weight);
+        }
+    }
+}
+
+/* Pass one has joined. Each worker invalidates its own target only
+ * when a changed quantized context is actually sampled by this target. */
+static void check_sampled_context(cooccur_int8_ctx_t *cc, int i, cbm_sem_term_state_t *state) {
+    const reverse_index_t *rev = cc->rev;
+    int first = rev->cached ? 0 : rev->offsets[i];
+    int end = rev->cached ? state->occurrences : rev->offsets[i+1];
+    int stride = occurrence_stride(end-first);
+    for (int k = first; !state->second && k < end; k += stride) {
+        cooccur_pos_t pair = occurrence_at(rev, i, k);
+        int d = pair.doc_id, pos = pair.pos;
+        for (int w = -CBM_SEM_WINDOW; w <= CBM_SEM_WINDOW; w++) {
+            if (!w || pos+w < 0 || pos+w >= cc->doc_token_counts[d]) continue;
+            int id = cc->doc_token_ids[d][pos+w];
+            if (id >= 0 && (!cc->entries[id].state ||
+                            cc->entries[id].state->context_changed)) {
+                state->second = true;
+                break;
+            }
         }
     }
 }
@@ -1036,6 +1101,12 @@ static void cooccur_worker_int8(int worker_id, void *ctx_ptr) {
                 tile_end = chunk_end;
             }
             for (int tid = tile_start; tid < tile_end; tid++) {
+                cbm_sem_term_state_t *state = cc->entries[tid].state;
+                if (state && !state->second) check_sampled_context(cc, tid, state);
+                if (state && !state->second) {
+                    cc->entries[tid].enriched_vec = state->final;
+                    continue;
+                }
                 /* RRI pass 2 starts from zero (no self-init) */
                 memset(&cc->entries[tid].enriched_vec, 0, sizeof(cbm_sem_vec_t));
                 cooccur_int8_one_target(cc, tid, &cc->entries[tid].enriched_vec);
@@ -1048,6 +1119,7 @@ typedef struct {
     corpus_entry_t *entries;
     int entry_count;
     _Atomic int next_idx;
+    bool final;
 } norm_ctx_t;
 
 static void normalize_worker(int worker_id, void *ctx_ptr) {
@@ -1064,7 +1136,10 @@ static void normalize_worker(int worker_id, void *ctx_ptr) {
             end = nc->entry_count;
         }
         for (int i = start; i < end; i++) {
+            cbm_sem_term_state_t *state = nc->entries[i].state;
+            if (state && !(nc->final ? state->second : state->dirty)) continue;
             cbm_sem_normalize(&nc->entries[i].enriched_vec);
+
         }
     }
 }
@@ -1090,6 +1165,7 @@ static void blend_worker(int worker_id, void *ctx_ptr) {
             end = bc->entry_count;
         }
         for (int i = start; i < end; i++) {
+            if (bc->entries[i].state && !bc->entries[i].state->second) continue;
             cbm_sem_normalize(&bc->entries[i].enriched_vec);
             for (int d = 0; d < CBM_SEM_DIM; d++) {
                 bc->entries[i].enriched_vec.v[d] =
@@ -1196,6 +1272,13 @@ typedef struct {
     _Atomic int next_idx;
 } pass1_quant_ctx_t;
 
+static int8_t quantize_context(float x) {
+    float v = x * CBM_SEM_INT8_MAX;
+    if (v > CBM_SEM_INT8_MAX) v = CBM_SEM_INT8_MAX;
+    if (v < -CBM_SEM_INT8_MAX) v = -CBM_SEM_INT8_MAX;
+    return (int8_t)(v >= 0 ? v + CBM_SEM_IDF_BASE : v - CBM_SEM_IDF_BASE);
+}
+
 static void pass1_quantize_worker(int worker_id, void *ctx_ptr) {
     (void)worker_id;
     pass1_quant_ctx_t *qc = ctx_ptr;
@@ -1213,14 +1296,7 @@ static void pass1_quantize_worker(int worker_id, void *ctx_ptr) {
             const cbm_sem_vec_t *src = &qc->entries[i].enriched_vec;
             int8_t *dst = &qc->pass1_q[(size_t)i * CBM_SEM_DIM];
             for (int d = 0; d < CBM_SEM_DIM; d++) {
-                float v = src->v[d] * CBM_SEM_INT8_MAX;
-                if (v > CBM_SEM_INT8_MAX) {
-                    v = CBM_SEM_INT8_MAX;
-                }
-                if (v < -CBM_SEM_INT8_MAX) {
-                    v = -CBM_SEM_INT8_MAX;
-                }
-                dst[d] = (int8_t)(v >= 0 ? v + CBM_SEM_IDF_BASE : v - CBM_SEM_IDF_BASE);
+                dst[d] = quantize_context(src->v[d]);
             }
         }
     }
@@ -1232,6 +1308,17 @@ static reverse_index_t *build_reverse_index(cbm_sem_corpus_t *corpus) {
     reverse_index_t *rev = cbm_calloc(CBM_MEM_CLASS_SEMANTIC, sizeof(reverse_index_t));
     if (!rev) {
         return NULL;
+    }
+    if (corpus->lookup) {
+        bool ready = true;
+        for (int i = 0; i < corpus->entry_count; i++) {
+            cbm_sem_term_state_t *s = corpus->entries[i].state;
+            if (!s || !s->positions || !s->ordinal || !s->occurrences) ready = false;
+        }
+        if (ready) {
+            rev->cached = corpus->entries;
+            return rev;
+        }
     }
     /* Phase A: count occurrences per token */
     int *counts =
@@ -1398,7 +1485,7 @@ static void finalize_pass2(finalize_params_t *p) {
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, pass1_q);
 
-    norm_ctx_t nc = {.entries = p->corpus->entries, .entry_count = p->corpus->entry_count};
+    norm_ctx_t nc = {.final = true, .entries = p->corpus->entries, .entry_count = p->corpus->entry_count};
     atomic_init(&nc.next_idx, 0);
     cbm_parallel_for(p->worker_count, normalize_worker, &nc, p->opts);
 }
@@ -1459,11 +1546,45 @@ void cbm_sem_corpus_finalize(cbm_sem_corpus_t *corpus) {
     };
     finalize_build_sources(&params);
     finalize_pass1(&params);
+    /* Replay whole occurrence lists for changed words, including any stride
+     * change. The second pass additionally reads first-pass neighbours. */
+    for (int i = 0; corpus->lookup && i < corpus->entry_count; i++) {
+        cbm_sem_term_state_t *state = corpus->entries[i].state;
+        if (state && !state->dirty) continue;
+        if (state) {
+            /* Pass two reads int8 neighbours, but blends the target's exact
+             * float value. Propagate only changes visible to the consumer. */
+            const cbm_sem_vec_t *v = &corpus->entries[i].enriched_vec;
+            state->second = true;
+            bool changed = false;
+            for (int d = 0; !changed && d < CBM_SEM_DIM; d++)
+                changed = quantize_context(v->v[d]) != quantize_context(state->first.v[d]);
+            state->first = *v;
+            state->context_changed = changed;
+        }
+    }
     finalize_pass2(&params);
+    for (int i = 0; corpus->lookup && i < corpus->entry_count; i++) {
+        corpus_entry_t *e = &corpus->entries[i];
+        cbm_sem_term_state_t *state = e->state;
+        if (!state) continue;
+        state->changed = state->df != e->doc_freq ||
+                         memcmp(&state->final, &e->enriched_vec, sizeof(state->final)) != 0;
+        state->df = e->doc_freq;
+        state->final = e->enriched_vec;
+    }
 
     cbm_free(CBM_MEM_CLASS_SEMANTIC, src_entries);
     free_reverse_index(rev);
-    corpus_release_docs(corpus);
+    if (!corpus->borrowed) corpus_release_docs(corpus);
+    /* Compute the same scalar IDF once, before parallel consumers start. */
+    if (corpus->doc_count && corpus->entry_count) {
+        corpus->weights = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)corpus->entry_count*sizeof(float));
+        for (int i = 0; corpus->weights && i < corpus->entry_count; i++) {
+            int df = corpus->entries[i].doc_freq;
+            corpus->weights[i] = df > 0 ? logf((float)corpus->doc_count/(float)df) : 0.0F;
+        }
+    }
     corpus->finalized = true;
 }
 
@@ -1517,6 +1638,7 @@ float cbm_sem_corpus_idf_at(const cbm_sem_corpus_t *corpus, int index) {
     if (!corpus || corpus->doc_count == 0 || index < 0 || index >= corpus->entry_count) {
         return 0.0F;
     }
+    if (corpus->weights) return corpus->weights[index];
     int df = corpus->entries[index].doc_freq;
     if (df <= 0) {
         return 0.0F;
@@ -1568,11 +1690,12 @@ void cbm_sem_corpus_free(cbm_sem_corpus_t *corpus) {
         cbm_free(CBM_MEM_CLASS_SEMANTIC, corpus->entries[i].token);
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, corpus->entries);
-    for (int d = 0; d < corpus->doc_count; d++) {
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, corpus->weights);
+    for (int d = 0; !corpus->borrowed && d < corpus->doc_count; d++) {
         cbm_free(CBM_MEM_CLASS_SEMANTIC, corpus->doc_token_ids[d]);
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, corpus->doc_token_ids);
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, corpus->doc_token_counts);
+    if (!corpus->borrowed) cbm_free(CBM_MEM_CLASS_SEMANTIC, corpus->doc_token_counts);
     if (corpus->token_map) {
         cbm_ht_foreach(corpus->token_map, free_ht_kv, NULL);
         cbm_ht_free(corpus->token_map);

@@ -493,7 +493,8 @@ static bool tld_step_int64(sqlite3_stmt *st, int64_t *out) {
 
 /* Gathers the staging store the way tld_gather_gbuf gathers the buffer. Key
  * strings are copied into `arena`. */
-static bool tld_gather_store(sqlite3 *db, const char *project, CBMArena *arena, tld_graph_t *g) {
+static bool tld_gather_store(sqlite3 *db, const char *project, CBMArena *arena, tld_graph_t *g,
+                             bool delta) {
     static const char kMax[] = "SELECT COALESCE(MAX(id), 0) FROM nodes WHERE project = ?1";
     static const char kCounts[] =
         "SELECT (SELECT COUNT(*) FROM nodes WHERE project = ?1 AND label IN "
@@ -505,6 +506,27 @@ static bool tld_gather_store(sqlite3 *db, const char *project, CBMArena *arena, 
         "FROM edges WHERE project = ?1 AND type = 'CALLS'))";
     static const char kEdges[] =
         "SELECT source_id, target_id FROM edges WHERE project = ?1 AND type = 'CALLS' ORDER BY id";
+    /* Use whole affected call components so canonical DFS order, recursion
+     * and transitive loop depth stay identical across splits and merges. */
+    static const char patch[] =
+        "CREATE TEMP TABLE touched_calls(id INTEGER PRIMARY KEY);"
+        "INSERT INTO touched_calls WITH RECURSIVE reach(id) AS ("
+        " SELECT id FROM call_seeds"
+        " UNION SELECT e.target_id FROM reach r CROSS JOIN edges e INDEXED BY idx_edges_source"
+        " WHERE e.source_id=r.id AND e.type='CALLS'"
+        " UNION SELECT e.source_id FROM reach r CROSS JOIN edges e INDEXED BY idx_edges_target"
+        " WHERE e.target_id=r.id AND e.type='CALLS') SELECT id FROM reach;";
+    static const char counts[] =
+        "SELECT (SELECT count(*) FROM touched_calls), (SELECT count(*) FROM touched_calls t"
+        " CROSS JOIN edges e INDEXED BY idx_edges_source WHERE e.source_id=t.id"
+        " AND e.project=?1 AND e.type='CALLS')";
+    static const char nodes[] =
+        "SELECT n.id,label,qualified_name,file_path,start_line,properties FROM touched_calls t"
+        " CROSS JOIN nodes n WHERE n.id=t.id AND n.project=?1";
+    static const char edges[] =
+        "SELECT source_id,target_id FROM touched_calls t CROSS JOIN edges e INDEXED BY idx_edges_source"
+        " WHERE e.source_id=t.id AND e.project=?1 AND e.type='CALLS' ORDER BY e.id";
+    if (delta && sqlite3_exec(db, patch, NULL, NULL, NULL) != SQLITE_OK) return false;
     sqlite3_stmt *st = NULL;
     int64_t maxid = 0;
     bool ok = sqlite3_prepare_v2(db, kMax, -1, &st, NULL) == SQLITE_OK &&
@@ -514,7 +536,7 @@ static bool tld_gather_store(sqlite3 *db, const char *project, CBMArena *arena, 
     st = NULL;
     int seed_cap = 0;
     int edge_count = 0;
-    ok = ok && sqlite3_prepare_v2(db, kCounts, -1, &st, NULL) == SQLITE_OK &&
+    ok = ok && sqlite3_prepare_v2(db, delta ? counts : kCounts, -1, &st, NULL) == SQLITE_OK &&
          sqlite3_bind_text(st, 1, project, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
          sqlite3_step(st) == SQLITE_ROW;
     if (ok) {
@@ -529,7 +551,7 @@ static bool tld_gather_store(sqlite3 *db, const char *project, CBMArena *arena, 
     if (!tld_graph_alloc(g, maxid, seed_cap, edge_count)) {
         return false;
     }
-    ok = sqlite3_prepare_v2(db, kNodes, -1, &st, NULL) == SQLITE_OK &&
+    ok = sqlite3_prepare_v2(db, delta ? nodes : kNodes, -1, &st, NULL) == SQLITE_OK &&
          sqlite3_bind_text(st, 1, project, -1, SQLITE_TRANSIENT) == SQLITE_OK;
     int rc = SQLITE_ROW;
     while (ok && (rc = sqlite3_step(st)) == SQLITE_ROW) {
@@ -553,7 +575,7 @@ static bool tld_gather_store(sqlite3 *db, const char *project, CBMArena *arena, 
     st = NULL;
     int64_t *sources =
         ok ? cbm_alloc(CBM_MEM_CLASS_OTHER, ((size_t)edge_count + 1) * sizeof(*sources)) : NULL;
-    ok = ok && sources && sqlite3_prepare_v2(db, kEdges, -1, &st, NULL) == SQLITE_OK &&
+    ok = ok && sources && sqlite3_prepare_v2(db, delta ? edges : kEdges, -1, &st, NULL) == SQLITE_OK &&
          sqlite3_bind_text(st, 1, project, -1, SQLITE_TRANSIENT) == SQLITE_OK;
     int n = 0;
     while (ok && (rc = sqlite3_step(st)) == SQLITE_ROW) {
@@ -589,7 +611,7 @@ static bool tld_gather_store(sqlite3 *db, const char *project, CBMArena *arena, 
     return ok;
 }
 
-int cbm_pipeline_complexity_recompute_store(cbm_store_t *store, const char *project) {
+static int apply_complexity(cbm_store_t *store, const char *project, bool delta) {
     sqlite3 *db = store && project ? cbm_store_get_db(store) : NULL;
     if (!db) {
         return -1;
@@ -603,7 +625,7 @@ int cbm_pipeline_complexity_recompute_store(cbm_store_t *store, const char *proj
     cbm_arena_init_lazy(&arena, CBM_ARENA_DEFAULT_BLOCK_SIZE);
     tld_graph_t g = {0};
     int *tld = NULL;
-    bool ok = tld_gather_store(db, project, &arena, &g) && (!g.maxid || tld_run(&g, &tld));
+    bool ok = tld_gather_store(db, project, &arena, &g, delta) && (!g.maxid || tld_run(&g, &tld));
     if (ok && g.seed_count && cbm_store_begin(store) == CBM_STORE_OK) {
         sqlite3_stmt *st = NULL;
         ok = sqlite3_prepare_v2(db,
@@ -632,4 +654,19 @@ int cbm_pipeline_complexity_recompute_store(cbm_store_t *store, const char *proj
     tld_graph_free(&g);
     cbm_arena_destroy(&arena);
     return ok ? 0 : -1;
+}
+
+int cbm_pipeline_complexity_recompute_store(cbm_store_t *store, const char *project) {
+    return apply_complexity(store, project, false);
+}
+
+int cbm_delta_complexity_update(cbm_store_t *store, const char *project) {
+    sqlite3_stmt *seeds = NULL;
+    if (sqlite3_prepare_v2(cbm_store_get_db(store), "SELECT 1 FROM call_seeds LIMIT 1",
+                           -1, &seeds, NULL) != SQLITE_OK) return -1;
+    int rc = sqlite3_step(seeds);
+    sqlite3_finalize(seeds);
+    if (rc == SQLITE_DONE) return 0;
+    if (rc != SQLITE_ROW) return -1;
+    return apply_complexity(store, project, true);
 }
