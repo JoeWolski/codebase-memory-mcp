@@ -17,11 +17,6 @@ typedef struct {
     bool has_minhash;
 } cbm_model_features_t;
 
-typedef struct {
-    uint64_t signature;
-    cbm_rsq_code_t ri;
-} cbm_model_code_t;
-
 enum { CBM_MODEL_CANDIDATE_LIMIT = 200 };
 
 typedef struct {
@@ -34,7 +29,7 @@ typedef struct cbm_model_doc {
     struct cbm_model_doc *next;
     char *qn, *tokens;
     int bytes;
-    bool dirty, live, changed, reuse_vector, code_changed;
+    bool dirty, live, changed, reuse_vector, signature_changed;
     cbm_model_pair_t *pairs, *previous;
     int pair_count, previous_pairs, pair_capacity;
     int *ids;
@@ -42,7 +37,7 @@ typedef struct cbm_model_doc {
     unsigned char *published;
     bool have_bytes;
     bool rescore, changed_pairs, candidates_dirty, admission_dirty;
-    cbm_model_code_t code;
+    uint64_t signature;
     cbm_model_features_t features;
 } cbm_model_doc_t;
 
@@ -79,6 +74,8 @@ typedef struct {
 
 typedef struct cbm_model_cache {
     cbm_projection_t projection;
+    /* Worker-local cursor, never published in the resident slot. */
+    struct sqlite3_stmt *token_reader;
     bool hit, write_failed;
     uint64_t serial;
     CBMHashTable *inputs;
@@ -110,6 +107,7 @@ void cbm_model_drop(void *ptr);
 cbm_model_cache_t *cbm_model_new(cbm_gbuf_t *gb);
 bool cbm_model_load(cbm_store_t *store, cbm_gbuf_t *gb, const char *project);
 bool cbm_model_save(cbm_store_t *store, cbm_gbuf_t *gb, const char *project);
+bool cbm_model_read_tokens(cbm_model_cache_t *cache, bool all);
 bool cbm_model_order(cbm_model_cache_t *cache, const cbm_gbuf_node_t **nodes, int count);
 bool cbm_model_bind_corpus(cbm_model_cache_t *c, cbm_sem_corpus_t *corpus, int *counts);
 bool cbm_model_capture(cbm_model_cache_t *cache, char **tokens, const size_t *offsets,

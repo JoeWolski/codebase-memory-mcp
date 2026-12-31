@@ -14,16 +14,15 @@
 #include <stdio.h>
 #include <string.h>
 
-#define MODEL_VERSION "cbm-semantic-3"
+#define MODEL_VERSION "cbm-semantic-5"
 /* The volatile context vectors live on different SQLite pages from
  * occurrence streams. No position payload changes for a context-only edit. */
 typedef struct {
     uint64_t revision;
     int df;
 } occurrence_header_t;
-typedef struct {
-    cbm_sem_vec_t first, final;
-} context_row_t;
+/* Only pass one is durable. Pass two is reproducible from this vector,
+ * the sampled positions and the ordered document token streams. */
 typedef struct {
     uint64_t serial;
     int records, pair_rows, buckets[16][16];
@@ -32,6 +31,7 @@ typedef struct {
 } model_header_t;
 
 static void model_free(cbm_model_cache_t *c) {
+    sqlite3_finalize(c->token_reader);
     cbm_ht_free(c->inputs);
     for (cbm_rank_input_t *row = c->ranking, *next; row; row = next) {
         next = row->next;
@@ -136,15 +136,15 @@ static void adjust_bands(cbm_model_cache_t *c, uint64_t sig, int delta) {
 
 void cbm_model_signature(cbm_model_cache_t *c, int index, uint64_t sig) {
     cbm_model_doc_t *d = c->ordered[index];
-    if (d->dirty || d->code.signature != sig) {
-        mark_bands(c, d->code.signature);
+    if (d->dirty || d->signature != sig) {
+        mark_bands(c, d->signature);
         mark_bands(c, sig);
     }
-    if (d->code.signature != sig) {
-        adjust_bands(c, d->code.signature, -1);
+    if (d->signature != sig) {
+        adjust_bands(c, d->signature, -1);
         adjust_bands(c, sig, 1);
-        d->code.signature = sig;
-        d->code_changed = true;
+        d->signature = sig;
+        d->signature_changed = true;
     }
 }
 
@@ -286,9 +286,8 @@ static bool read_record(cbm_model_cache_t *c, sqlite3_stmt *st) {
         if (count != d->features.count || count > CBM_SEM_MAX_TOKENS ||
             (n && ((const char *)tail)[n-1]) || d->features.slot < 0 ||
             d->features.slot >= INT_MAX-1) return false;
-        d->tokens = cbm_model_alloc(c, (size_t)n + 1);
-        if (!d->tokens) return false;
-        if (n) memcpy(d->tokens, tail, n);
+        /* The reverse index supplies numeric IDs for surviving documents.
+         * Leave validated text in the pager until a consumer needs it. */
         d->bytes = n;
         if (d->features.slot >= c->next_slot) c->next_slot = d->features.slot + 1;
         c->previous_count++;
@@ -297,11 +296,9 @@ static bool read_record(cbm_model_cache_t *c, sqlite3_stmt *st) {
     }
     if (kind == 6) {
         cbm_model_term_t *term = cbm_ht_get(c->terms,key);
-        if (!term || term->context_loaded || len != sizeof(context_row_t)) return false;
-        context_row_t row;
-        memcpy(&row,data,sizeof(row));
-        term->state.first = row.first;
-        term->state.final = row.final;
+        if (!term || term->context_loaded || len != sizeof(term->state.first)) return false;
+        memcpy(&term->state.first, data, sizeof(term->state.first));
+        term->state.replay = true;
         term->context_loaded = true;
         return true;
     }
@@ -322,12 +319,12 @@ static bool read_record(cbm_model_cache_t *c, sqlite3_stmt *st) {
     return true;
 }
 
-/* Keep rapidly changing codes separate from documents. Each block fits
- * twice in a 64 KiB database page. A single hot term can change most codes,
- * so stream blocks in slot order with bounded scratch memory. */
-enum { CODES_PER_BLOCK = 56 };
+/* Only previous bucket membership is needed for incremental discovery.
+ * Dense RI codes are evaluated from ordered tokens when scoring needs them.
+ * A block covers 512 stable slots, independent of canonical function order. */
+enum { SIGNATURES_PER_BLOCK = 512 };
 
-static bool read_codes(sqlite3 *db, const char *project, cbm_model_cache_t *c) {
+static bool read_signatures(sqlite3 *db, const char *project, cbm_model_cache_t *c) {
     cbm_model_doc_t **slots = calloc((size_t)c->next_slot, sizeof(*slots));
     if (!slots) return false;
     for (cbm_model_doc_t *d = c->documents; d; d = d->next) slots[d->features.slot] = d;
@@ -343,14 +340,14 @@ static bool read_codes(sqlite3 *db, const char *project, cbm_model_cache_t *c) {
         char expected[16];
         snprintf(expected, sizeof(expected), "%010d", offset);
         int count = c->next_slot - offset;
-        if (count > CODES_PER_BLOCK) count = CODES_PER_BLOCK;
+        if (count > SIGNATURES_PER_BLOCK) count = SIGNATURES_PER_BLOCK;
         if (!key || strcmp(key, expected) || !data || count <= 0 ||
-            bytes != (int)(count * sizeof(cbm_model_code_t))) break;
+            bytes != (int)(count * sizeof(uint64_t))) break;
         uint64_t seed = XXH3_64bits_withSeed(data, bytes, XXH3_64bits(key, strlen(key)));
         if (XXH3_64bits_withSeed(NULL, 0, seed) != (uint64_t)sqlite3_column_int64(st, 2)) break;
         for (int i = 0; i < count; i++, offset++) {
-            if (slots[offset]) memcpy(&slots[offset]->code, data + i * sizeof(cbm_model_code_t),
-                                      sizeof(cbm_model_code_t));
+            if (slots[offset]) memcpy(&slots[offset]->signature, data + i * sizeof(uint64_t),
+                                      sizeof(uint64_t));
         }
     }
     sqlite3_finalize(st);
@@ -391,8 +388,8 @@ bool cbm_model_load(cbm_store_t *store, cbm_gbuf_t *gb, const char *project) {
                 sqlite3_bind_text(st, 1, project, -1, SQLITE_STATIC) == SQLITE_OK;
         while (valid && (rc = sqlite3_step(st)) == SQLITE_ROW) valid = read_record(c, st);
         sqlite3_finalize(st);
-        if (!valid || rc != SQLITE_DONE || !read_codes(db, project, c)) return false;
-        sql = "SELECT 6,key,data,NULL,digest FROM semantic_context WHERE project=?1";
+        if (!valid || rc != SQLITE_DONE || !read_signatures(db, project, c)) return false;
+        sql = "SELECT 6,key,data,NULL,digest FROM semantic_context NOT INDEXED WHERE project=?1";
         valid = sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK &&
                 sqlite3_bind_text(st, 1, project, -1, SQLITE_STATIC) == SQLITE_OK;
         while (valid && (rc = sqlite3_step(st)) == SQLITE_ROW) valid = read_record(c, st);
@@ -420,6 +417,11 @@ bool cbm_model_load(cbm_store_t *store, cbm_gbuf_t *gb, const char *project) {
         for (cbm_model_doc_t *d = c->documents; d; d = d->next) pairs += d->previous_pairs > 0;
         if (pairs != header.pair_rows) return false;
     }
+    if (sqlite3_prepare_v2(db, "SELECT tail FROM semantic_cache"
+                               " WHERE project=?1 AND kind=1 AND key=?2",
+                           -1, &c->token_reader, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(c->token_reader, 1, project, -1, SQLITE_TRANSIENT) != SQLITE_OK)
+        return false;
     c->loaded = true;
     if (!mark_inputs(db, c) || !ranking_inputs(db, c)) return false;
     /* Unchanged documents already carry their sorted neighbour tokens and
@@ -437,6 +439,30 @@ bool cbm_model_load(cbm_store_t *store, cbm_gbuf_t *gb, const char *project) {
               sqlite3_step(adj) == SQLITE_DONE;
     sqlite3_finalize(adj);
     return ok;
+}
+
+/* Hydrate only rows about to be replaced or removed. Batched indexing and
+ * the diagnostic token dump also consume strings for retained documents.
+ * The cursor sees the same transaction as read_record. A resident hit is
+ * pinned by the model generation. No SQLite-owned pointer escapes a step. */
+bool cbm_model_read_tokens(cbm_model_cache_t *c, bool all) {
+    if (!c || !c->loaded) return true;
+    sqlite3_stmt *st = c->token_reader;
+    for (cbm_model_doc_t *d = c->documents; d; d = d->next) {
+        if (d->tokens || !d->bytes || (!all && d->live && !d->dirty)) continue;
+        if (sqlite3_bind_text(st, 2, d->qn, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_step(st) != SQLITE_ROW) return false;
+        const char *text = sqlite3_column_blob(st, 0);
+        if (!text || sqlite3_column_bytes(st, 0) != d->bytes || text[d->bytes-1]) return false;
+        int count = 0;
+        for (int i = 0; i < d->bytes; i++) count += text[i] == 0;
+        if (count != d->features.count) return false;
+        d->tokens = cbm_model_alloc(c, (size_t)d->bytes + 1);
+        if (!d->tokens) return false;
+        memcpy(d->tokens, text, (size_t)d->bytes);
+        if (sqlite3_reset(st) != SQLITE_OK) return false;
+    }
+    return true;
 }
 
 bool cbm_model_order(cbm_model_cache_t *c, const cbm_gbuf_node_t **nodes, int count) {
@@ -481,10 +507,11 @@ bool cbm_model_order(cbm_model_cache_t *c, const cbm_gbuf_node_t **nodes, int co
         c->ordered[i] = d;
         c->ordinal[d->features.slot] = i + 1;
     }
+    if (!cbm_model_read_tokens(c, false)) return false;
     for (cbm_model_doc_t *d = c->documents; d; d = d->next) {
         if (!d->live) {
-            mark_bands(c, d->code.signature);
-            adjust_bands(c, d->code.signature, -1);
+            mark_bands(c, d->signature);
+            adjust_bands(c, d->signature, -1);
         }
         if (d->live && !d->dirty) continue;
         for (int i = 0; i < d->bytes; i += (int)strlen(d->tokens+i)+1) {
@@ -535,8 +562,41 @@ static bool merge_positions(cbm_model_cache_t *c, cbm_model_term_t *t) {
     return true;
 }
 
+/* A graph edit can revisit definitions without changing a single token.
+ * Equal cardinality alone misses slot recycling. Require every former QN to
+ * survive and compare the complete sequences of all revisited documents.
+ * Canonical order, sampling and both context dependency sets then agree. */
+static bool same_token_streams(const cbm_model_cache_t *c, char **tokens,
+                               const size_t *offsets, const int *counts) {
+    if (!c->loaded || c->count != c->previous_count) return false;
+    for (const cbm_model_doc_t *d = c->documents; d; d = d->next) {
+        if (!d->live) return false;
+        if (!d->dirty) continue;
+        int i = c->ordinal[d->features.slot] - 1;
+        if (i < 0 || counts[i] != d->features.count) return false;
+        const char *saved = d->tokens;
+        for (int j = 0; j < counts[i]; j++) {
+            const char *word = tokens[offsets[i] + j];
+            if (strcmp(saved, word)) return false;
+            saved += strlen(word) + 1;
+        }
+    }
+    return true;
+}
+
 bool cbm_model_capture(cbm_model_cache_t *c, char **tokens, const size_t *offsets, const int *counts) {
     if (!tokens || !offsets) return false;
+    if (same_token_streams(c, tokens, offsets, counts)) {
+        /* Keep dirty document features and pair scoring independent of
+         * corpus validity. No occurrence revision needs to advance. */
+        for (int i = 0; i < c->count; i++)
+            if (c->ordered[i]->dirty) c->ordered[i]->changed = true;
+        for (cbm_model_term_t *t = c->vocabulary; t; t = t->next) {
+            t->state.dirty = false;
+            t->state.ordinal = c->ordinal;
+        }
+        return true;
+    }
     for (int i = 0; i < c->count; i++) {
         cbm_model_doc_t *d = c->ordered[i];
         if (!d->dirty) continue;
@@ -694,6 +754,10 @@ bool cbm_model_save(cbm_store_t *store, cbm_gbuf_t *gb, const char *project) {
         if (!r->live && !c->partial_docs) ok = write_record(del, 5, r->key, NULL, 0, NULL, 0);
         else if (r->changed) ok = write_record(put, 5, r->key, r->data, r->len, NULL, 0);
     }
+    /* Keep the volatile pair scores together on leaf pages. Interleaving
+     * them with large, stable document records journals a page of untouched
+     * features for almost every few score changes. Both runs are still
+     * inside the same publication transaction. */
     int n = 0, pair_rows = 0;
     for (cbm_model_doc_t *d = c->documents; ok && d; d = d->next) {
         pair_rows += d->live && d->pair_count;
@@ -704,7 +768,8 @@ bool cbm_model_save(cbm_store_t *store, cbm_gbuf_t *gb, const char *project) {
                   memcmp(d->pairs, d->previous, d->pair_count * sizeof(*d->pairs))))
             ok = write_record(put, 4, d->qn, d->pairs,
                               (int)(d->pair_count * sizeof(*d->pairs)), NULL, 0);
-        if (!ok) break;
+    }
+    for (cbm_model_doc_t *d = c->documents; ok && d; d = d->next) {
         if (!d->live) ok = write_record(del, 1, d->qn, NULL, 0, NULL, 0);
         else {
             n++;
@@ -732,10 +797,9 @@ bool cbm_model_save(cbm_store_t *store, cbm_gbuf_t *gb, const char *project) {
             ok = write_record(put,2,t->name,&state,sizeof(state),t->state.positions,
                               t->state.occurrences*(int)sizeof(uint64_t));
         }
-        if (ok && (t->state.dirty || t->state.changed)) {
-            context_row_t row = {.first=t->state.first,.final=t->state.final};
-            ok = write_record(context,6,t->name,&row,sizeof(row),NULL,0);
-        }
+        if (ok && t->state.dirty)
+            ok = write_record(context, 6, t->name, &t->state.first,
+                              sizeof(t->state.first), NULL, 0);
     }
     sqlite3_finalize(context);
     sqlite3_finalize(remove_context);
@@ -743,19 +807,19 @@ bool cbm_model_save(cbm_store_t *store, cbm_gbuf_t *gb, const char *project) {
     while (slots && !c->ordinal[slots-1]) slots--;
     char key[16];
     for (int offset = 0; ok && offset < slots;) {
-        cbm_model_code_t codes[CODES_PER_BLOCK] = {0};
+        uint64_t signatures[SIGNATURES_PER_BLOCK] = {0};
         int count = slots - offset;
-        if (count > CODES_PER_BLOCK) count = CODES_PER_BLOCK;
+        if (count > SIGNATURES_PER_BLOCK) count = SIGNATURES_PER_BLOCK;
         bool dirty = offset + count > c->old_slots ||
                      (offset + count == slots && slots != c->old_slots);
         for (int i = 0; i < count; i++) {
             int ordinal = c->ordinal[offset+i];
-            if (!ordinal || c->ordered[ordinal-1]->dirty || c->ordered[ordinal-1]->code_changed)
+            if (!ordinal || c->ordered[ordinal-1]->dirty || c->ordered[ordinal-1]->signature_changed)
                 dirty = true;
-            if (ordinal) codes[i] = c->ordered[ordinal-1]->code;
+            if (ordinal) signatures[i] = c->ordered[ordinal-1]->signature;
         }
         snprintf(key, sizeof(key), "%010d", offset);
-        if (dirty) ok = write_record(put, 3, key, codes, (int)(count * sizeof(*codes)), NULL, 0);
+        if (dirty) ok = write_record(put, 3, key, signatures, (int)(count * sizeof(*signatures)), NULL, 0);
         offset += count;
     }
     sqlite3_stmt *prune = NULL;

@@ -630,6 +630,7 @@ static bool tok_buf_append(tok_buf_t *b, char **tokens, int count) {
 typedef struct {
     const cbm_gbuf_node_t **node_ptrs; /* node pointer per function index */
     cbm_gbuf_t *gbuf;                  /* read-only during tokenization */
+    bool need_saved_strings;
     tok_buf_t *bufs;                   /* per worker: appended token pointers */
     int *tok_worker;                   /* per function: which worker's buffer */
     size_t *tok_off;                   /* per function: offset inside that buffer */
@@ -657,6 +658,12 @@ static void tokenize_worker(int worker_id, void *ctx_ptr) {
             cbm_model_doc_t *d = cache->ordered ? cache->ordered[f] :
                                  cbm_ht_get(cache->docs, n->qualified_name);
             if (d && !d->dirty) {
+                /* Bound documents already have numeric IDs. Only capture
+                 * changed strings and preserve the optional diagnostic dump. */
+                if (cache->ordered && !tc->need_saved_strings) {
+                    tc->token_counts[f] = d->features.count;
+                    continue;
+                }
                 char *saved[CBM_SEM_MAX_TOKENS];
                 char *word = d->tokens;
                 for (int i = 0; i < d->features.count; i++) {
@@ -745,7 +752,7 @@ static void vec_build_worker(int worker_id, void *ctx_ptr) {
         }
 
         int tc = vc->token_counts[f];
-        char **tokens = &vc->all_tokens[vc->offsets[f]];
+        char **tokens = vc->cache ? NULL : &vc->all_tokens[vc->offsets[f]];
 
         /* Each token is resolved to its corpus index ONCE: both loops below ask
          * about every token, and asking by name cost a hash lookup plus a
@@ -780,7 +787,6 @@ static void vec_build_worker(int worker_id, void *ctx_ptr) {
             }
             if (same) {
                 doc->reuse_vector = true;
-                vc->funcs[f].ri_code = doc->code.ri;
                 continue;
             }
         }
@@ -848,9 +854,8 @@ static void sig_build_worker(int worker_id, void *ctx_ptr) {
 
         if (sc->cache) {
             cbm_model_doc_t *d = sc->cache->ordered[f];
-            if (!d->dirty &&
-                !memcmp(&d->code.ri, &sc->funcs[f].ri_code, sizeof(d->code.ri))) {
-                sc->signatures[f] = d->code.signature;
+            if (d->reuse_vector) {
+                sc->signatures[f] = d->signature;
                 continue;
             }
 
@@ -882,11 +887,6 @@ static void sig_build_worker(int worker_id, void *ctx_ptr) {
                 sig |= (PSE_ONE_ULL << h);
             }
         }
-        if (sc->cache) {
-            cbm_model_doc_t *d = sc->cache->ordered[f];
-            d->code_changed = true;
-            d->code.ri = sc->funcs[f].ri_code;
-        }
         sc->signatures[f] = sig;
     }
 }
@@ -905,6 +905,7 @@ typedef struct {
     cbm_sem_func_t *funcs;
     uint64_t *signatures;
     cbm_model_cache_t *model;
+    const cbm_sem_corpus_t *corpus;
     int *edge_counts; /* budget applied sequentially in phase6b (determinism) */
     cbm_sem_config_t cfg;
     float record_floor; /* kept from here up; under the threshold: signals dump only */
@@ -985,6 +986,34 @@ static int score_collect_candidates(score_ctx_t *sc, int i, score_seen_t *seen, 
     return cand_count;
 }
 
+/* A retained signature and pair score need no RI payload. When a new
+ * neighbour forces scoring, reconstruct the missing code in worker-local
+ * scratch. Two workers may encounter the same endpoint concurrently. */
+static void reconstruct_ri(const cbm_sem_corpus_t *corpus, const cbm_model_doc_t *doc,
+                           cbm_sem_func_t *func) {
+    pse_token_src_t src = {.corpus = corpus, .token_index = doc->ids};
+    cbm_sem_vec_t dense = {0};
+    (void)cbm_sem_compose(&dense, doc->features.count, pse_corpus_token, &src);
+    cbm_sem_normalize(&dense);
+    cbm_rsq_encode(dense.v, &func->ri_code);
+}
+
+static float score_current_pair(const score_ctx_t *sc, int i, int j) {
+    const cbm_sem_func_t *a = &sc->funcs[i], *b = &sc->funcs[j];
+    cbm_sem_func_t left, right;
+    if (sc->model && sc->model->ordered[i]->reuse_vector) {
+        left = *a;
+        reconstruct_ri(sc->corpus, sc->model->ordered[i], &left);
+        a = &left;
+    }
+    if (sc->model && sc->model->ordered[j]->reuse_vector) {
+        right = *b;
+        reconstruct_ri(sc->corpus, sc->model->ordered[j], &right);
+        b = &right;
+    }
+    return cbm_sem_combined_score(a, b, &sc->cfg);
+}
+
 /* Score one candidate pair (i, j) and push a deferred candidate edge if the
  * score passes the threshold. ADMISSION (the per-node max_edges budget) is
  * deliberately NOT decided here: the old check-then-increment on shared
@@ -1002,7 +1031,7 @@ static void score_try_emit(score_ctx_t *sc, int i, int j, int c, deferred_edge_b
     bool compatible = !strcmp(sc->funcs[i].file_ext, sc->funcs[j].file_ext);
     if (compatible)
         score = reusable ? src->previous[c].score :
-                cbm_sem_combined_score(&sc->funcs[i], &sc->funcs[j], &sc->cfg);
+                score_current_pair(sc, i, j);
     if (src && src->pairs) {
         src->pairs[c].slot = dst->features.slot;
         src->pairs[c].score = score;
@@ -1224,7 +1253,7 @@ static void phase5c_build_lsh_buckets(const uint64_t *signatures, int func_count
         sem_bucket_t *mapped[SEM_LSH_BANDS][16];
         for (int f = 0; f < func_count; f++) {
             cbm_model_doc_t *d = cache->ordered[f];
-            d->candidates_dirty = d->dirty || !cache->loaded || d->code.signature != signatures[f];
+            d->candidates_dirty = d->dirty || !cache->loaded || d->signature != signatures[f];
             cbm_model_signature(cache, f, signatures[f]);
         }
         /* Values can collide. Aggregate both generations by physical bucket.
@@ -1584,7 +1613,10 @@ static void phase2_tokenize(const cbm_gbuf_node_t **node_ptrs, cbm_gbuf_t *gbuf,
         }
         return;
     }
+    char dump_path[CBM_SZ_1K];
     tokenize_ctx_t tc = {
+        .need_saved_strings = cbm_safe_getenv("CBM_SEM_STATE_DUMP", dump_path,
+                                              sizeof(dump_path), NULL) != NULL,
         .node_ptrs = node_ptrs,
         .gbuf = gbuf,
         .bufs = bufs,
@@ -1848,11 +1880,12 @@ static void sem_corpus_dump(const cbm_sem_corpus_t *corpus, const char *suffix) 
 }
 
 /* Phase 6a: score candidate pairs in parallel and collect deferred edges. */
-static void phase6a_score_candidates(cbm_model_cache_t *model, cbm_sem_func_t *funcs, uint64_t *signatures, int *edge_counts,
+static void phase6a_score_candidates(const cbm_sem_corpus_t *corpus, cbm_model_cache_t *model, cbm_sem_func_t *funcs, uint64_t *signatures, int *edge_counts,
                                      sem_bucket_t **band_buckets, cbm_sem_config_t cfg,
                                      float record_floor, deferred_edge_buf_t *worker_bufs,
                                      int func_count, int worker_count) {
     score_ctx_t sc = {
+        .corpus = corpus,
         .model = model,
         .funcs = funcs,
         .signatures = signatures,
@@ -1920,7 +1953,7 @@ static cbm_sem_corpus_t *run_corpus_phase(cbm_gbuf_t *gbuf, char **all_tokens,
 
 /* Phases 6a/6b bundled: parallel scoring + sequential merge of deferred
  * edges.  Returns the number of emitted edges. */
-static int run_scoring_phase(cbm_gbuf_t *gbuf, cbm_sem_func_t *funcs, uint64_t *signatures,
+static int run_scoring_phase(cbm_gbuf_t *gbuf, const cbm_sem_corpus_t *corpus, cbm_sem_func_t *funcs, uint64_t *signatures,
                              sem_bucket_t **band_buckets, cbm_sem_config_t cfg, int func_count,
                              int worker_count) {
     int *edge_counts =
@@ -1952,14 +1985,23 @@ static int run_scoring_phase(cbm_gbuf_t *gbuf, cbm_sem_func_t *funcs, uint64_t *
     }
 
     CBM_PROF_START(t_phase6a);
-    sem_state_dump(funcs, func_count);
     cbm_model_cache_t *model = cbm_gbuf_model(gbuf);
+    /* Diagnostics and uncached scoring consume every code directly. */
+    char dump[CBM_SZ_1K];
+    if (model && model->ordered && (!model->complete ||
+        cbm_safe_getenv("CBM_SEM_STATE_DUMP", dump, sizeof(dump), NULL) ||
+        cbm_safe_getenv("CBM_SEM_PAIR_SIGNALS", dump, sizeof(dump), NULL))) {
+        for (int i = 0; i < func_count; i++)
+            if (model->ordered[i]->reuse_vector)
+                reconstruct_ri(corpus, model->ordered[i], &funcs[i]);
+    }
+    sem_state_dump(funcs, func_count);
     if (model && !model->complete) model = NULL;
     if (model) {
         model->same_config = model->loaded && !memcmp(&model->config, &cfg, sizeof(cfg));
         model->config = cfg;
     }
-    phase6a_score_candidates(model, funcs, signatures, edge_counts, band_buckets, cfg, record_floor,
+    phase6a_score_candidates(corpus, model, funcs, signatures, edge_counts, band_buckets, cfg, record_floor,
                              worker_bufs, func_count, worker_count);
     if (model) {
         int reused = 0;
@@ -3839,6 +3881,13 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
             return CBM_NOT_FOUND;
         }
     }
+    char dump_path[CBM_SZ_1K];
+    if ((!cache || cbm_safe_getenv("CBM_SEM_STATE_DUMP", dump_path, sizeof(dump_path), NULL)) &&
+        !cbm_model_read_tokens(cbm_gbuf_model(gbuf), true)) {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, funcs);
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, node_ptrs);
+        return CBM_NOT_FOUND;
+    }
     /* Phase 1b: Decode minhash + profile + build api/type/deco vectors (PARALLEL). */
     cbm_sem_ensure_ready();
     CBM_PROF_START(t_phase1b);
@@ -3924,7 +3973,7 @@ int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx) {
 
         /* Phase 6: Parallel scoring + sequential edge merge. */
         total_edges =
-            run_scoring_phase(gbuf, funcs, signatures, band_buckets, cfg, func_count, worker_count);
+            run_scoring_phase(gbuf, corpus, funcs, signatures, band_buckets, cfg, func_count, worker_count);
 
         sem_mem_mark("6_score");
     }

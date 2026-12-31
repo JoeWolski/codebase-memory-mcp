@@ -138,6 +138,7 @@ struct cbm_store {
     const char *db_path;        /* heap-allocated, or NULL for :memory: */
     char errbuf[CBM_SZ_512];
     bool patch; /* nested store batches use savepoints under the publication transaction */
+    bool snapshot_pinned;           /* the request requires a single generation */
     bool read_batch;                /* a read batch's transaction is open */
     uint64_t read_batch_started_ms; /* when it was last (re)begun */
     /* In-memory adjacency (graph_mem.h). Only a read-only query store of a
@@ -283,11 +284,19 @@ bool cbm_store_read_batch_begin(cbm_store_t *s) {
     return true;
 }
 
+bool cbm_store_read_snapshot_begin(cbm_store_t *s) {
+    if (s && s->snapshot_pinned) return sqlite3_get_autocommit(s->db) == 0;
+    if (!cbm_store_read_batch_begin(s)) return false;
+    s->snapshot_pinned = true;
+    return true;
+}
+
 void cbm_store_read_batch_end(cbm_store_t *s) {
     if (!s || !s->read_batch) {
         return;
     }
     s->read_batch = false;
+    s->snapshot_pinned = false;
     if (s->db && !sqlite3_get_autocommit(s->db)) {
         (void)sqlite3_exec(s->db, "COMMIT;", NULL, NULL, NULL);
     }
@@ -301,7 +310,8 @@ void cbm_store_read_batch_expire_for_test(cbm_store_t *s) {
 }
 
 static void read_batch_renew(cbm_store_t *s) {
-    if (!s->read_batch || cbm_now_ms() - s->read_batch_started_ms < ST_READ_BATCH_MS) {
+    if (!s->read_batch || s->snapshot_pinned ||
+        cbm_now_ms() - s->read_batch_started_ms < ST_READ_BATCH_MS) {
         return;
     }
     cbm_store_read_batch_end(s);
@@ -1097,7 +1107,7 @@ static cbm_store_t *store_open_mode(const char *path, bool in_memory, bool creat
     if (patch) {
         if (exec_sql(s, ST_WRITE_CACHE_SQL) != CBM_STORE_OK ||
             exec_sql(s, "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;"
-                        "PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=2147418112;"
+                        "PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=17179869184;"
                         "BEGIN IMMEDIATE;") != CBM_STORE_OK) {
             cbm_store_close(s);
             return NULL;
@@ -14129,8 +14139,9 @@ static int vs_tests_last(cbm_store_t *s, vs_cand_t *cands, int n, int upto,
     }
     sqlite3_finalize(stmt);
     if (rc == CBM_STORE_OK) {
-        memcpy(cands, code, (size_t)ncode * sizeof(*cands));
-        memcpy(cands + ncode, tests, (size_t)ntests * sizeof(*cands));
+        /* A successful empty vector search can have a NULL candidate array. */
+        if (ncode) memcpy(cands, code, (size_t)ncode * sizeof(*cands));
+        if (ntests) memcpy(cands + ncode, tests, (size_t)ntests * sizeof(*cands));
         *out_code = ncode;
         *out_walked = ncode + ntests;
     }

@@ -756,6 +756,11 @@ endif
 # dlopen/dlsym import surface with it. The composition gate asserts the symbols
 # are absent from every release artifact.
 SQLITE3_OMIT_FLAGS = -DSQLITE_OMIT_LOAD_EXTENSION
+# The patch connection can read large semantic tables beyond SQLite's
+# default 2 GiB ceiling. Keep the upstream defaults on other platforms.
+ifeq ($(shell uname -sm),Linux x86_64)
+SQLITE3_OMIT_FLAGS += -DSQLITE_MAX_MMAP_SIZE=17179869184LL
+endif
 SQLITE3_SRC = vendored/sqlite3/sqlite3.c
 SQLITE3_CFLAGS = -std=c11 -O2 -w -DSQLITE_DQS=0 -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS5 \
                  $(SQLITE3_OMIT_FLAGS) $(MEMWASTE_VENDOR_CFLAGS)

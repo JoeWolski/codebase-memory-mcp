@@ -406,6 +406,22 @@ TEST(store_read_batch_snapshot_renews) {
     ASSERT_STR_EQ(name, "latest");
     free(name);
 
+    /* Multi-statement request snapshots survive the normal renewal point. */
+    ASSERT_TRUE(cbm_store_read_snapshot_begin(reader));
+    name = read_batch_name(reader);
+    ASSERT_STR_EQ(name, "latest");
+    free(name);
+    ASSERT_TRUE(read_batch_rename(writer, "during_request"));
+    cbm_store_read_batch_expire_for_test(reader);
+    ASSERT_TRUE(cbm_store_read_snapshot_begin(reader));
+    name = read_batch_name(reader);
+    ASSERT_STR_EQ(name, "latest");
+    free(name);
+    cbm_store_read_batch_end(reader);
+    name = read_batch_name(reader);
+    ASSERT_STR_EQ(name, "during_request");
+    free(name);
+
     /* Begin refuses while another transaction is open; close ends a batch. */
     ASSERT_EQ(cbm_store_begin(writer), CBM_STORE_OK);
     ASSERT_FALSE(cbm_store_read_batch_begin(writer));

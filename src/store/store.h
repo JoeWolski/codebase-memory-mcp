@@ -524,6 +524,9 @@ int cbm_store_rollback(cbm_store_t *s);
  * a transaction is already open. For read-only work only; end it before any
  * write, transaction or read scope on the same store. Close ends it. */
 bool cbm_store_read_batch_begin(cbm_store_t *s);
+/* Keep a single snapshot through a multi-statement request. Idempotent on
+ * repeated resolution of the same store. End with cbm_store_read_batch_end. */
+bool cbm_store_read_snapshot_begin(cbm_store_t *s);
 void cbm_store_read_batch_end(cbm_store_t *s);
 /* Test seam: make an open read batch due for renewal at its next statement. */
 void cbm_store_read_batch_expire_for_test(cbm_store_t *s);

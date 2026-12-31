@@ -187,6 +187,8 @@ typedef struct {
     const int *ordinal;
     int occurrences;
     bool context_changed;
+    /* Cold load needs pass two even when none of its dependencies changed. */
+    bool replay;
 } cbm_sem_term_state_t;
 typedef cbm_sem_term_state_t *(*cbm_sem_term_lookup_fn)(void *, const char *);
 /* The caller owns the ID lists and counts until corpus destruction. */

@@ -20,6 +20,9 @@
 #define XXH_INLINE_ALL
 #include "xxhash/xxhash.h"
 
+#if defined(__SSE2__) && !defined(__FMA__)
+#include <emmintrin.h>
+#endif
 #include <ctype.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -489,9 +492,20 @@ void cbm_sem_vec_add_scaled(cbm_sem_vec_t *dst, const cbm_sem_vec_t *src, float 
     if (!dst || !src) {
         return;
     }
+    /* Each lane is one independent dimension. Keep the token order and
+     * separate multiply/add rounding, including when dst == src. */
+#if defined(__SSE2__) && !defined(__FMA__)
+    _Static_assert(CBM_SEM_DIM % 4 == 0, "complete SSE lanes");
+    const __m128 weight = _mm_set1_ps(scale);
+    for (int i = 0; i < CBM_SEM_DIM; i += 4) {
+        __m128 term = _mm_mul_ps(weight, _mm_loadu_ps(src->v + i));
+        _mm_storeu_ps(dst->v + i, _mm_add_ps(_mm_loadu_ps(dst->v + i), term));
+    }
+#else
     for (int i = 0; i < CBM_SEM_DIM; i++) {
         dst->v[i] += scale * src->v[i];
     }
+#endif
 }
 
 int cbm_sem_compose(cbm_sem_vec_t *out, int count, cbm_sem_token_vec_fn get, const void *ud) {
@@ -1024,9 +1038,31 @@ typedef struct {
 
 static inline void sem_vec_add_int8_scaled(cbm_sem_vec_t *dst, const int8_t *src, float scale) {
     const float mul = scale * (CBM_SEM_UNIT_POS / CBM_SEM_INT8_MAX);
+#if defined(__SSE2__) && !defined(__FMA__)
+    _Static_assert(CBM_SEM_DIM % 16 == 0, "complete int8 blocks");
+    const __m128 weight = _mm_set1_ps(mul);
+    for (int d = 0; d < CBM_SEM_DIM; d += 16) {
+        /* Sign extend bytes to words, then to four groups of signed ints.
+         * Every int8 is exactly representable in binary32. */
+        __m128i bytes = _mm_loadu_si128((const __m128i *)(src + d));
+        __m128i sign = _mm_cmpgt_epi8(_mm_setzero_si128(), bytes);
+        __m128i lo = _mm_unpacklo_epi8(bytes, sign);
+        __m128i hi = _mm_unpackhi_epi8(bytes, sign);
+        __m128i ls = _mm_srai_epi16(lo, 15);
+        __m128i hs = _mm_srai_epi16(hi, 15);
+        __m128i groups[] = {_mm_unpacklo_epi16(lo, ls), _mm_unpackhi_epi16(lo, ls),
+                            _mm_unpacklo_epi16(hi, hs), _mm_unpackhi_epi16(hi, hs)};
+        for (int i = 0; i < 4; i++) {
+            float *out = dst->v + d + i * 4;
+            __m128 term = _mm_mul_ps(weight, _mm_cvtepi32_ps(groups[i]));
+            _mm_storeu_ps(out, _mm_add_ps(_mm_loadu_ps(out), term));
+        }
+    }
+#else
     for (int d = 0; d < CBM_SEM_DIM; d++) {
         dst->v[d] += mul * (float)src[d];
     }
+#endif
 }
 
 /* RRI pass 2 accumulator for a single target token, reading int8-quantized
@@ -1103,7 +1139,7 @@ static void cooccur_worker_int8(int worker_id, void *ctx_ptr) {
             for (int tid = tile_start; tid < tile_end; tid++) {
                 cbm_sem_term_state_t *state = cc->entries[tid].state;
                 if (state && !state->second) check_sampled_context(cc, tid, state);
-                if (state && !state->second) {
+                if (state && !state->second && !state->replay) {
                     cc->entries[tid].enriched_vec = state->final;
                     continue;
                 }
@@ -1137,7 +1173,7 @@ static void normalize_worker(int worker_id, void *ctx_ptr) {
         }
         for (int i = start; i < end; i++) {
             cbm_sem_term_state_t *state = nc->entries[i].state;
-            if (state && !(nc->final ? state->second : state->dirty)) continue;
+            if (state && !(nc->final ? (state->second || state->replay) : state->dirty)) continue;
             cbm_sem_normalize(&nc->entries[i].enriched_vec);
 
         }
@@ -1165,11 +1201,13 @@ static void blend_worker(int worker_id, void *ctx_ptr) {
             end = bc->entry_count;
         }
         for (int i = start; i < end; i++) {
-            if (bc->entries[i].state && !bc->entries[i].state->second) continue;
+            const cbm_sem_term_state_t *state = bc->entries[i].state;
+            if (state && !state->second && !state->replay) continue;
+            const cbm_sem_vec_t *first = state ? &state->first : &bc->pass1[i];
             cbm_sem_normalize(&bc->entries[i].enriched_vec);
             for (int d = 0; d < CBM_SEM_DIM; d++) {
                 bc->entries[i].enriched_vec.v[d] =
-                    (CBM_SEM_RRI_BETA * bc->pass1[i].v[d]) +
+                    (CBM_SEM_RRI_BETA * first->v[d]) +
                     (CBM_SEM_RRI_ALPHA * bc->entries[i].enriched_vec.v[d]);
             }
         }
@@ -1448,7 +1486,10 @@ static void finalize_pass2(finalize_params_t *p) {
         cbm_parallel_for(p->worker_count, pass1_quantize_worker, &qc, p->opts);
     }
 
-    cbm_sem_vec_t *pass1 =
+    /* Bound entries own their exact first vector across both passes. Only
+     * the uncached path needs a separate snapshot before overwriting it. */
+    bool bound = p->rev->cached != NULL;
+    cbm_sem_vec_t *pass1 = bound ? NULL :
         cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)p->corpus->entry_count * sizeof(cbm_sem_vec_t));
     if (pass1) {
         for (int i = 0; i < p->corpus->entry_count; i++) {
@@ -1473,7 +1514,7 @@ static void finalize_pass2(finalize_params_t *p) {
         cbm_parallel_for(p->worker_count, cooccur_worker_int8, &cc, p->opts);
     }
 
-    if (pass1) {
+    if (bound || pass1) {
         blend_ctx_t bc = {
             .entries = p->corpus->entries,
             .pass1 = pass1,
@@ -1568,8 +1609,13 @@ void cbm_sem_corpus_finalize(cbm_sem_corpus_t *corpus) {
         corpus_entry_t *e = &corpus->entries[i];
         cbm_sem_term_state_t *state = e->state;
         if (!state) continue;
+        /* Replay alone is not invalidation. A cold process lacks old final
+         * bytes for comparison, so conservatively propagate any sampled
+         * dependency change. Resident workers can still compare exactly. */
         state->changed = state->df != e->doc_freq ||
-                         memcmp(&state->final, &e->enriched_vec, sizeof(state->final)) != 0;
+                         (state->replay ? state->second :
+                          memcmp(&state->final, &e->enriched_vec, sizeof(state->final)) != 0);
+        state->replay = false;
         state->df = e->doc_freq;
         state->final = e->enriched_vec;
     }

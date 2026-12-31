@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 BINARY = Path(__file__).resolve().parents[1] / "build/c/codebase-memory-mcp"
@@ -217,6 +218,74 @@ cc_library(name="native", srcs=glob(["**/*.cc"], exclude=["skip.cc"]))
         self.assertEqual(self.logical_graph("damaged"), self.logical_graph("recovered"))
         with sqlite3.connect(db) as conn:
             self.assertFalse(conn.execute("SELECT 1 FROM semantic_cache WHERE digest=0").fetchone())
+
+    def test_first_pass_storage_survives_restart_and_rejects_bad_rows(self):
+        self.graph("replay")
+        db = self.root / "replay" / (self.project + ".db")
+        for i, damage in enumerate((None, "data=substr(data,1,42)", "digest=0")):
+            with sqlite3.connect(db) as conn:
+                sizes = conn.execute("SELECT DISTINCT length(data) FROM semantic_context")
+                self.assertEqual(list(sizes), [(768 * 4,)])
+                if damage:
+                    self.assertEqual(conn.execute(
+                        f"UPDATE semantic_context SET {damage} WHERE rowid="
+                        "(SELECT min(rowid) FROM semantic_context)").rowcount, 1)
+            self.write("early.cc", f"int aardvark_{i}(int value) {{ return value; }}")
+            self.graph("replay")
+            self.graph(f"reference{i}")
+            self.assertEqual(self.logical_graph("replay"), self.logical_graph(f"reference{i}"))
+
+    def test_signature_blocks_recover_and_prune_across_slot_boundaries(self):
+        self.write("zzzz_bulk.cc", "".join(
+            f"int distance_{i}(int speed) {{ return speed * {i}; }}\n" for i in range(520)))
+        self.graph("blocks")
+        db = self.root / "blocks" / (self.project + ".db")
+        with sqlite3.connect(db) as conn:
+            rows = conn.execute("SELECT key,length(data) FROM semantic_cache "
+                                "WHERE kind=3 ORDER BY key").fetchall()
+            self.assertEqual([key for key, _ in rows], ["0000000000", "0000000512"])
+            self.assertEqual(rows[0][1], 512 * 8)
+            self.assertGreater(rows[1][1], 0)
+            self.assertLess(rows[1][1], 512 * 8)
+            conn.execute("UPDATE semantic_cache SET data=substr(data,1,7) "
+                         "WHERE kind=3 AND key='0000000512'")
+        self.write("ahead.cc", "int estimate_distance(int speed) { return speed; }")
+        self.graph("blocks")
+        self.graph("rebuilt")
+        self.assertEqual(self.logical_graph("blocks"), self.logical_graph("rebuilt"))
+        (self.repo / "zzzz_bulk.cc").unlink()
+        self.graph("blocks")
+        self.graph("pruned")
+        self.assertEqual(self.logical_graph("blocks"), self.logical_graph("pruned"))
+        with sqlite3.connect(db) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM semantic_cache "
+                                          "WHERE kind=3").fetchone(), (1,))
+
+    def test_lazy_token_text_for_diagnostics_and_batched_repair(self):
+        for i in range(16):
+            self.write(f"speed{i}.cc", f"int speed_{i}(int distance) {{ return distance; }}")
+        self.graph("lazy")
+        for i, setting in enumerate(({"CBM_SEM_STATE_DUMP": str(self.root / "state")},
+                                     {"CBM_SEM_BATCH": "4"})):
+            self.write("early.cc", f"int aardvark_{i}(int duration) {{ return duration; }}")
+            with patch.dict(os.environ, setting):
+                self.graph("lazy")
+                self.graph(f"fresh{i}")
+            self.assertEqual(self.logical_graph("lazy"), self.logical_graph(f"fresh{i}"))
+
+    def test_incompatible_model_version_rebuilds_on_repair(self):
+        self.graph("legacy")
+        db = self.root / "legacy" / (self.project + ".db")
+        with sqlite3.connect(db) as conn:
+            self.assertEqual(conn.execute(
+                "UPDATE semantic_cache SET key='cbm-semantic-3' WHERE kind=0").rowcount, 1)
+        self.write("new.cc", "int compute_duration(int seconds) { return seconds; }")
+        self.graph("legacy")
+        self.graph("current")
+        self.assertEqual(self.logical_graph("legacy"), self.logical_graph("current"))
+        with sqlite3.connect(db) as conn:
+            self.assertEqual(conn.execute("SELECT key FROM semantic_cache WHERE kind=0").fetchall(),
+                             [("cbm-semantic-5",)])
 
     def test_context_loss_reconstructs_vectors_and_occurrences(self):
         self.graph("context")

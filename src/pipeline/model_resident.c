@@ -122,7 +122,7 @@ void cbm_model_release(cbm_model_cache_t *c) {
         cbm_model_doc_t **docs = &slot->docs;
         for (cbm_model_doc_t *d = c->documents; d; d = d->next) {
             if (!d->live) continue;
-            d->dirty = d->live = d->changed = d->reuse_vector = d->code_changed = false;
+            d->dirty = d->live = d->changed = d->reuse_vector = d->signature_changed = false;
             d->previous_pairs = d->pair_count;
             d->pair_count = 0;
             d->rescore = d->changed_pairs = d->candidates_dirty = d->admission_dirty = false;

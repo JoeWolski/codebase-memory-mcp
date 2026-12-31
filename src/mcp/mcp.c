@@ -2770,8 +2770,8 @@ static cbm_store_t *resolve_store_internal(cbm_mcp_server_t *srv, const char *pr
 static cbm_store_t *resolve_store(cbm_mcp_server_t *srv, const char *project) {
     /* Query-only callers (every read tool): strictly non-mutating resolve. */
     cbm_store_t *store = resolve_store_internal(srv, project, false, false, NULL, false);
-    if (store && srv->read_batch_tool) {
-        (void)cbm_store_read_batch_begin(store);
+    if (store && srv->read_batch_tool && !cbm_store_read_snapshot_begin(store)) {
+        return NULL;
     }
     return store;
 }
@@ -25756,15 +25756,13 @@ static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const c
     return cbm_mcp_text_result(msg, true);
 }
 
-/* Read tools whose work is store reads from start to end run them in one store
- * read batch (cbm_store_read_batch_begin). Left out: tools that write, open
- * their own transaction or read scope (detect_changes), or hold the store
- * across a long scan or a git subprocess (search_code, index_status). */
+/* Keep graph reads on one generation even across slow scans and subprocesses.
+ * Comparison and change detection manage their own transaction scopes. */
 static bool mcp_tool_reads_in_batch(const char *tool_name) {
     static const char *const batched[] = {
         "query_graph",      "trace_path",           "trace_call_path",  "search_graph",
         "get_architecture", "get_graph_schema",     "get_code_snippet", "get_file_outline",
-        "compare_graphs",   "check_index_coverage",
+        "index_status",     "check_index_coverage",   "search_code",
     };
     for (size_t i = 0; tool_name && i < sizeof(batched) / sizeof(batched[0]); i++) {
         if (strcmp(tool_name, batched[i]) == 0) {
